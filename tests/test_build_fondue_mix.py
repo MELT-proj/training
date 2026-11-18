@@ -77,9 +77,12 @@ def test_each_scored_asr_leaf_matches_exactly_one_wer_rule_and_the_rules_validat
     rules = yaml.safe_load("rules:\n" + "\n".join(line[6:] for line in bfm.cut_filter_rules(phase, bands)))["rules"]
     cut_filter.validate_config({"scores_root": "/x", "rules": rules})
 
+    k = 0 if phase == "constant" else 1
     for e in train:
         wer_rules = [n for n, r in rules.items() if "array" in r and cut_filter.rule_matches(r["match"], e["tags"])]
-        assert len(wer_rules) == (1 if e["tags"]["task"] == "asr" else 0), e["rel"]
+        # a band of 0 keeps a corpus out of the phase (FalAR while the LR is constant), so it needs no rule there
+        in_phase = e["tags"]["task"] == "asr" and bfm.wer_band(e["rel"], e["tags"]["lang"])[k] > 0
+        assert len(wer_rules) == (1 if in_phase else 0), e["rel"]
 
 
 def test_granary_ast_feeds_asr_from_the_supervision_and_st_from_the_translation():
@@ -158,11 +161,11 @@ def test_every_mosel_language_has_a_leaf_and_a_histogram():
 
 
 def _synth_text():
-    """The committed annealing config, the same with the committed spec added (both as text), the spec and the report."""
+    """The committed annealing config with FalAR, the same with the committed spec added (both as text), the spec and the report."""
     import json
 
     spec = json.loads(bfm.SYNTH_SPEC.read_text())
-    base = bfm.RENDERED["anneal"].read_text()
+    base = bfm.FALAR_OUT.read_text()
     text, report = bfm.apply_synth(base, spec)
     return base, text, spec, report
 
@@ -191,9 +194,9 @@ def _leaves(ds):
 
 def test_every_synthetic_leaf_matches_exactly_its_own_rule_and_a_noisy_copy_matches_none():
     cut_filter = pytest.importorskip("melt.training.data.audio.lhotse.cut_filter")
-    _, new, spec, _ = _synth()
+    old, new, spec, _ = _synth()
     rules = cut_filter.validate_config(new["cut_filter"])
-    assert len(rules) == 13 + len(spec["rules"])
+    assert len(rules) == len(old["cut_filter"]["rules"]) + len(spec["rules"])
     st = copies = 0
     for g, leaf in _leaves(new):
         tags = {**leaf["tags"], **g["tags"]}
@@ -310,14 +313,14 @@ def test_noisy_copies_take_their_policy_share_of_a_group_and_the_group_keeps_its
 
 def test_a_config_that_already_has_the_collection_is_refused():
     _, _, spec, _ = _synth()
-    text, _ = bfm.apply_synth(bfm.RENDERED["anneal"].read_text(), spec)
+    text, _ = bfm.apply_synth(bfm.FALAR_OUT.read_text(), spec)
     with pytest.raises(ValueError, match="already carries"):
         bfm.apply_synth(text, spec)
 
 
 def test_the_synthetic_config_changes_nothing_but_the_mixture_the_rules_and_the_comments():
     yaml = pytest.importorskip("yaml")
-    base = bfm.RENDERED["anneal"].read_text()
+    base = bfm.FALAR_OUT.read_text()
     import json
 
     text, _ = bfm.apply_synth(base, json.loads(bfm.SYNTH_SPEC.read_text()))
@@ -328,3 +331,87 @@ def test_the_synthetic_config_changes_nothing_but_the_mixture_the_rules_and_the_
     assert a["data"]["train_ds"].pop("snapshot_every_n_steps") == 512
     assert b["data"]["train_ds"].pop("snapshot_every_n_steps") == bfm.SYNTH_SNAPSHOT_EVERY
     assert a == b  # the schedule, the run keys, the model and the batching are untouched
+
+
+# --- FalAR (build_fondue_mix.py falar) -------------------------------------------------------------
+
+
+def _falar():
+    p = bfm.FALAR_POOL
+    base = bfm.RENDERED["anneal"].read_text()
+    text, report = bfm.apply_asr_corpus(base, p["rel"], p["lang"], p["hours"], p["cuts"], bfm.Survival(bfm.QUALITY))
+    return base, text, report
+
+
+def test_the_committed_configs_are_the_passes_output():
+    """Fondue-anneal-falar.yaml is the falar pass over the render, and Fondue-anneal-synth.yaml the synth pass over that."""
+    import json
+
+    _, text, _ = _falar()
+    assert bfm.FALAR_OUT.read_text() == text
+    synth, _ = bfm.apply_synth(text, json.loads(bfm.SYNTH_SPEC.read_text()))
+    assert bfm.SYNTH_OUT.read_text() == synth
+
+
+def test_falar_stays_out_of_the_constant_phase_and_keeps_its_band_when_annealing():
+    survival = bfm.Survival(bfm.QUALITY)
+    leaf = {"rel": "falar/pt/train", "tags": {"task": "asr", "lang": "pt", "scored": "wer"}}
+    assert survival.share(leaf, "constant") == 0.0  # the constant phase's mix and total_hours do not move
+    assert survival.share(leaf, "anneal") * bfm.FALAR_POOL["hours"] == pytest.approx(2613.2, abs=0.1)
+    assert not survival.unknown
+    assert "falar/pt/train" in {e["rel"] for e in bfm.asr_leaves("pt", set())}
+
+
+def test_falar_changes_nothing_but_the_mixture_the_rules_and_the_comments():
+    yaml = pytest.importorskip("yaml")
+    base, text, _ = _falar()
+    a, b = yaml.safe_load(base), yaml.safe_load(text)
+    ra, rb = a["data"]["train_ds"]["cut_filter"]["rules"], b["data"]["train_ds"]["cut_filter"]["rules"]
+    assert set(rb) - set(ra) == {"asr_wer_c00a20"} and all(ra[k] == rb[k] for k in ra)
+    assert rb["asr_wer_c00a20"]["max"] == pytest.approx(0.1999)
+    for c in (a, b):
+        c["data"]["train_ds"]["input_cfg"] = c["data"]["train_ds"]["cut_filter"]["rules"] = None
+    assert a == b
+
+
+def test_falar_moves_the_weights_as_the_policy_does_and_every_level_sums_to_one():
+    yaml = pytest.importorskip("yaml")
+    cut_filter = pytest.importorskip("melt.training.data.audio.lhotse.cut_filter")
+    base, text, report = _falar()
+    old, new = yaml.safe_load(base)["data"]["train_ds"], yaml.safe_load(text)["data"]["train_ds"]
+    assert sum(g["weight"] for g in new["input_cfg"]) == pytest.approx(1.0, abs=1e-6)
+    factors = {"asr": set(), "st": set()}
+    for before, after in zip(old["input_cfg"], new["input_cfg"]):
+        assert before["tags"] == after["tags"]
+        assert sum(x["weight"] for x in after["input_cfg"]) == pytest.approx(1.0, abs=1e-6)
+        if before["tags"] == {"task": "asr", "lang": "pt"}:
+            falar = after["input_cfg"][-1]
+            assert falar["shar_path"].endswith("/falar/pt/train") and "text_field" not in falar["tags"]
+            rules = cut_filter.validate_config(new["cut_filter"])
+            assert list(cut_filter.resolve_leaf_rules(rules, [], {**falar["tags"], **after["tags"]})) == [
+                "asr_wer_c00a20"
+            ]
+            ratios = [y["weight"] / x["weight"] for x, y in zip(before["input_cfg"], after["input_cfg"])]
+            assert max(ratios) == pytest.approx(min(ratios), rel=1e-6)  # the old corpora scale together
+        else:
+            assert [x["weight"] for x in before["input_cfg"]] == [x["weight"] for x in after["input_cfg"]]
+            factors[before["tags"]["task"]].add(round(after["weight"] / before["weight"], 6))
+    # outside pt, the policy moves every ASR language by one factor and every ST direction by another
+    assert len(factors["asr"]) == 1 and len(factors["st"]) == 1
+    # pt gains audio (hours**beta with 2,613 h more), the ST audio share falls with the task split
+    assert report["lang_audio"][1] > report["lang_audio"][0]
+    assert report["st_audio"][1] < report["st_audio"][0]
+    assert report["policy_dev"] < 0.01 and report["corpus_dev"] < 0.02  # the deployed weights follow the policy
+
+
+def test_falar_is_added_once_and_before_the_collection():
+    import json
+
+    p = bfm.FALAR_POOL
+    _, text, _ = _falar()
+    survival = bfm.Survival(bfm.QUALITY)
+    with pytest.raises(ValueError, match="already carries falar"):
+        bfm.apply_asr_corpus(text, p["rel"], p["lang"], p["hours"], p["cuts"], survival)
+    synth, _ = bfm.apply_synth(bfm.RENDERED["anneal"].read_text(), json.loads(bfm.SYNTH_SPEC.read_text()))
+    with pytest.raises(ValueError, match="SpeechBlocks-Synth-v1"):
+        bfm.apply_asr_corpus(synth, p["rel"], p["lang"], p["hours"], p["cuts"], survival)

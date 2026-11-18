@@ -99,6 +99,11 @@ WER_BY_CORPUS = {
     "mls_sidon": (0.15, 0.05),
     "voxpopuli": (0.15, 0.05),
     "gigaspeech": (0.15, 0.05),
+    # FalAR joins the annealing phase only (2026-11-18): a bound of 0 keeps it out of the constant phase, whose
+    # deployed mixture and total_hours (hence the schedule) it must not move. Its references are edited text ("Sr.",
+    # spelled-out numbers), so WER is inflated (median 0.175 for Parakeet; 0.157 for the corpus authors' own ASR):
+    # 0.20 keeps 2,613 of its 4,715 h, where 0.10 would keep 1,307 and 0.05 only 571.
+    "falar": (0.0, 0.20),
 }
 # Languages where the recognizer, not the data, is the problem: on human-transcribed
 # speech (CV22 + FLEURS) it keeps < 75% (first tier) or < 85% (second) of the hours at
@@ -149,6 +154,9 @@ FLEURS_DIRS = {
 }  # fmt: skip
 # FLEURS leaves with no custom.pnc_text: they train on the (unpunctuated) supervision.
 FLEURS_WITHOUT_PNC = ("ga",)
+# FalAR: European Portuguese parliament speech (Assembleia da Republica, CC BY 4.0; preprocessing docs/falar.md).
+# Its text is `wrd`, the default supervision text, cased and punctuated: no text_field.
+FALAR_LANGS = ("pt",)
 ENGLISH_EXTRA = (
     "gigaspeech/train",
     # People's Speech: clean_sa is not used (PI, 11-04). clean's tars carry PAX headers (member names
@@ -205,6 +213,8 @@ def asr_leaves(lang: str, scored: set[str]) -> list[dict]:
             found.append((f"yodas-granary/{GRANARY_DIRS[lang]}/ast", None))
     if lang in FLEURS_DIRS:
         found.append((f"fleurs/{FLEURS_DIRS[lang]}/train", None if lang in FLEURS_WITHOUT_PNC else PNC))
+    if lang in FALAR_LANGS:
+        found.append((f"falar/{lang}/train", None))
     if lang == "en":
         found += [(rel, PNC) for rel in ENGLISH_EXTRA]
     out = []
@@ -292,6 +302,8 @@ def cut_filter_rules(phase: str, bands: list[tuple[float, float]]) -> list[str]:
     k = 0 if phase == "constant" else 1
     lines = []
     for band in sorted(set(bands), key=lambda b: (b[0], b[1])):
+        if band[k] <= 0:
+            continue  # its corpora keep nothing in this phase, so they are not in its mix (FalAR while the LR is constant)
         lines += [
             f"        asr_wer_{band_name(band)}: # WER < {band[k]:.2f}",
             f"          match: {{task: asr, scored: wer, wer_band: {band_name(band)}}}",
@@ -613,7 +625,9 @@ def cmd_render(args: argparse.Namespace) -> None:
                 "# new data seed so it does not replay phase 1's draw order. Launch it with a\n"
                 "# MELT_SEED other than phase 1's: the launcher sets shard_seed from it."
             )
-            text = text.replace("  resume_from_checkpoint: null", "  resume_from_checkpoint: null # the launcher sets it")
+            text = text.replace(
+                "  resume_from_checkpoint: null", "  resume_from_checkpoint: null # the launcher sets it"
+            )
             text = text.replace("    seed: 1337\n    shard_seed: 1337", "    seed: 1338\n    shard_seed: 1338", 1)
         text = text.replace("stop_after_step: null # @@STOP_AFTER_STEP@@", stop)
         text = text.replace(
@@ -647,6 +661,191 @@ def cmd_render(args: argparse.Namespace) -> None:
     print(f"\ntotal_hours {total_hours:,.0f}; max_steps {max_steps}; annealing from step {anneal_step}.")
     if survival.unknown:
         print("Leaves with no quality histogram (kept whole):\n  " + "\n  ".join(sorted(survival.unknown)))
+
+
+# --- one ASR corpus added to the rendered annealing config (FalAR) ----------------------------
+#
+# The deployed configs were rendered before FalAR was in the pool, from an hours cache that no longer exists. A full
+# re-render would re-measure every source; this pass adds the corpus to the rendered annealing text instead and moves the
+# deployed weights exactly as the policy would: the corpus takes its hours**alpha share of its language's audio, its
+# language's share of the ASR audio follows hours**beta with the new total, the task split follows the surviving hours,
+# and every other group's audio scales by the ratio of its policy share after and before. The constant phase is not
+# touched. Once `sources` and `render` are re-run with FalAR in the pool, the render carries it and this pass refuses.
+
+FALAR_OUT = HERE / "Fondue-anneal-falar.yaml"
+FALAR_POOL = {"rel": "falar/pt/train", "lang": "pt", "hours": 4714.83, "cuts": 768834}  # preprocessing docs/falar.md
+
+
+def asr_leaf_entry(pad: int, rel: str, lang: str, band: tuple[float, float], weight: float, note: str) -> list[str]:
+    """A scored ASR leaf, as ``build_group_block`` writes one (tags in the renderer's order)."""
+    space = " " * pad
+    tags = {"task": "asr", "lang": lang, "scored": "wer", "wer_band": band_name(band), "region_code": lang}
+    return [
+        f"{space}- type: lhotse_shar",
+        f"{space}  shar_path: ${{oc.env:LOCAL_DATASETS_DIR}}/{rel}",
+        f"{space}  weight: {weight:.10f}",
+        f"{space}  tags:",
+        *[f"{space}    {k}: {v}" for k, v in tags.items()],
+        f"{space}  {note}",
+    ]
+
+
+def apply_asr_corpus(
+    base: str, rel: str, lang: str, pool_hours: float, pool_cuts: int, survival: Survival
+) -> tuple[str, dict]:
+    """``base`` (the rendered annealing config) with one scored ASR corpus added to its language. Returns text and report."""
+    if f"/{rel}\n" in base:
+        raise ValueError(f"the base config already carries {rel}")
+    if "synth_stream" in base:
+        raise ValueError("the base config already carries SpeechBlocks-Synth-v1: add the corpus before `synth`")
+    band = wer_band(rel, lang)
+    share = survival.share({"rel": rel, "tags": {"task": "asr", "lang": lang, "scored": "wer"}}, "anneal")
+    if survival.unknown:
+        raise ValueError(f"no WER histogram for {rel}")
+    h_f = pool_hours * share
+    cuts_f = max(1, round(pool_cuts * share))
+    mean_f = pool_hours * 3600 / pool_cuts  # the renderer keeps the leaf's mean cut (survivors only leave it)
+
+    lines = base.splitlines()
+    start, end, indent = cmw._find_block(lines, "train_ds", "input_cfg")
+    groups = parse_mix(lines, start, end)
+    for g in groups:
+        g["mean"] = sum(x["w"] * x["mean"] for x in g["leaves"])
+        g["task"] = g["tags"]["task"]
+    tot = sum(g["w"] * g["mean"] for g in groups)
+    for g in groups:
+        g["A"] = g["w"] * g["mean"] / tot  # the group's share of the audio drawn, as deployed
+    target = next(g for g in groups if g["task"] == "asr" and g["tags"]["lang"] == lang)
+    held = {t: sum(g["hours"] for g in groups if g["task"] == t) for t in ("asr", "st")}
+    total = sum(held.values())
+    asr = [g for g in groups if g["task"] == "asr"]
+    s_old = sum(g["hours"] ** BETA["anneal"] for g in asr)
+    s_new = s_old - target["hours"] ** BETA["anneal"] + (target["hours"] + h_f) ** BETA["anneal"]
+    total_new, asr_new = total + h_f, held["asr"] + h_f
+
+    # How closely the deployed shares follow the policy from the config's own (rounded) numbers: a check, not an input.
+    policy_dev = max(abs(g["A"] / (held["asr"] / total * g["hours"] ** BETA["anneal"] / s_old) - 1) for g in asr)
+    for g in groups:
+        if g["task"] == "asr":
+            h = g["hours"] + (h_f if g is target else 0.0)
+            r = (asr_new / total_new * h ** BETA["anneal"] / s_new) / (
+                held["asr"] / total * g["hours"] ** BETA["anneal"] / s_old
+            )
+        else:
+            r = total / total_new
+        g["A_new"] = g["A"] * r
+    z_audio = sum(g["A_new"] for g in groups)
+    for g in groups:
+        g["A_new"] /= z_audio
+
+    # Inside the language: corpus audio in proportion to hours**alpha.
+    old = target["leaves"]
+    s_in = sum(x["hours"] ** ALPHA for x in old)
+    a_f = h_f**ALPHA / (s_in + h_f**ALPHA)
+    corpus_dev = max(abs((x["w"] * x["mean"] / target["mean"]) / (x["hours"] ** ALPHA / s_in) - 1) for x in old)
+    z = (1 - a_f) / target["mean"] + a_f / mean_f
+    for x in old:
+        x["w_new"] = x["w"] * (1 - a_f) / (target["mean"] * z)
+    w_f = a_f / (mean_f * z)
+    for g in groups:
+        g["mean_new"] = 1 / z if g is target else g["mean"]
+    u = {id(g): g["A_new"] / g["mean_new"] for g in groups}
+    zu = sum(u.values())
+    for g in groups:
+        g["w_new"] = u[id(g)] / zu
+
+    replace: dict[int, str] = {}
+    insert: dict[int, list[str]] = defaultdict(list)
+    for g in groups:
+        replace[g["weight_line"]] = f"{' ' * (g['pad'] + 2)}weight: {g['w_new']:.10f}"
+        m = GROUP_NOTE.match(lines[g["head"]])
+        hours = g["hours"] + (h_f if g is target else 0.0)
+        n = g["n"] + (1 if g is target else 0)
+        replace[g["head"]] = (
+            f"{m['pad']}# {m['key']}: {hours:,.1f} h across {n} corpora -- "
+            f"{g['w_new'] * 100:.1f}% of the cuts, {g['A_new'] * 100:.1f}% of the audio"
+        )
+        keep = (1 - a_f) if g is target else 1.0
+        for x in g["leaves"]:
+            q = x["w"] * x["mean"] / g["mean"]
+            lm = LEAF_NOTE.match(lines[x["note_line"]])
+            replace[x["note_line"]] = (
+                f"{lm['pad']}# {lm['hours']} h, mean cut {lm['mean']} s, {g['A_new'] * q * keep * 100:.1f}% of the audio"
+            )
+            if g is target:
+                replace[x["weight_line"]] = f"{' ' * (g['pad'] + 6)}weight: {x['w_new']:.10f}"
+    note = f"# {h_f:,.1f} h, mean cut {mean_f:.1f} s, {target['A_new'] * a_f * 100:.1f}% of the audio"
+    insert[target["stop"]] += asr_leaf_entry(target["pad"] + 4, rel, lang, band, w_f, note)
+
+    # the WER rule of the corpus's band, unless the render already has one for it
+    name = f"asr_wer_{band_name(band)}"
+    if f"        {name}:" not in lines:
+        r_start, r_end, _ = cmw._find_block(lines, "cut_filter", "rules")
+        first = next(i for i in range(r_start, r_end) if lines[i].startswith("        asr_wer_"))
+        insert[first] += [
+            f"        {name}: # WER < {band[1]:.2f}",
+            f"          match: {{task: asr, scored: wer, wer_band: {band_name(band)}}}",
+            "          array: wer",
+            "          missing: keep # languages neither recognizer covers",
+            f"          max: {band[1] - 0.0001:.4f}",
+        ]
+
+    st_share = held["st"] / total_new
+    for i, line in enumerate(lines[:20]):
+        if "# Weights on the hours surviving this phase's filters: ST " in line:
+            replace[i] = re.sub(r"ST [0-9.]+% of them", f"ST {st_share:.1%} of them", line)
+    note_at = next(i for i in range(start, 0, -1) if re.match(r"^\s+# \d+ corpora, \d+ language entries", lines[i]))
+    m = re.match(r"^(\s+)# (\d+) corpora, (\d+) language entries, ([\d,]+\.\d) h total\.$", lines[note_at])
+    if not m:
+        raise ValueError(f"line {note_at + 1}: unexpected mix summary")
+    pad = m[1]
+    replace[note_at] = (
+        f"{pad}# {int(m[2]) + 1} corpora, {m[3]} language entries, {float(m[4].replace(',', '')) + h_f:,.1f} h total."
+    )
+    insert[note_at + 1] += [
+        f"{pad}# {rel} (build_fondue_mix.py `falar`): {h_f:,.1f} of its {pool_hours:,.1f} h survive WER < {band[1]:.2f},",
+        f"{pad}# {target['A_new'] * a_f:.1%} of the audio drawn. It joins the {lang} group and the weights moved as the policy",
+        f"{pad}# moves them; the notes describe the mixture with it.",
+    ]
+    replace[0] = (
+        "# Fondue-anneal-falar.yaml: generated by build_fondue_mix.py `falar` from Fondue-anneal.yaml. Do not hand-edit."
+    )
+    insert[1] += [f"# Fondue-anneal.yaml plus {rel} ({h_f:,.0f} h after its WER band), weights moved by the policy."]
+
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        out += insert.get(i, [])
+        out.append(replace.get(i, line))
+    out += insert.get(len(lines), [])
+    report = {
+        "share": share, "hours": h_f, "cuts": cuts_f, "mean": mean_f, "audio": target["A_new"] * a_f,
+        "lang_audio": (target["A"], target["A_new"]), "lang_weight": (target["w"], target["w_new"]),
+        "st_audio": (sum(g["A"] for g in groups if g["task"] == "st"), sum(g["A_new"] for g in groups if g["task"] == "st")),
+        "policy_dev": policy_dev, "corpus_dev": corpus_dev, "z_audio": z_audio, "groups": groups,
+    }  # fmt: skip
+    return "\n".join(out) + "\n", report
+
+
+def cmd_falar(args: argparse.Namespace) -> None:
+    base = Path(args.base).read_text()
+    p = FALAR_POOL
+    text, rep = apply_asr_corpus(base, p["rel"], p["lang"], p["hours"], p["cuts"], Survival(Path(args.quality)))
+    out = Path(args.out)
+    out.write_text(text)
+    print(f"{p['rel']} -> {out}")
+    print(
+        f"WER band {wer_band(p['rel'], p['lang'])[1]:.2f}: {rep['hours']:,.1f} of {p['hours']:,.1f} h ({rep['share']:.1%}), "
+        f"~{rep['cuts']:,} cuts, mean cut {rep['mean']:.2f} s; {rep['audio']:.2%} of the audio drawn"
+    )
+    print(
+        f"{p['lang']} group: audio {rep['lang_audio'][0]:.2%} -> {rep['lang_audio'][1]:.2%}, "
+        f"cuts {rep['lang_weight'][0]:.2%} -> {rep['lang_weight'][1]:.2%}; ST audio "
+        f"{rep['st_audio'][0]:.2%} -> {rep['st_audio'][1]:.2%}"
+    )
+    print(
+        f"checks: deployed language shares follow hours**beta to {rep['policy_dev']:.2%}, corpus shares hours**alpha to "
+        f"{rep['corpus_dev']:.2%}; audio shares summed to {rep['z_audio']:.6f} before renormalising"
+    )
 
 
 # --- SpeechBlocks-Synth-v1 ------------------------------------------------------------------
@@ -1031,7 +1230,7 @@ def main() -> None:
         default=str(SYNTH_SPEC),
         help="the leaf spec made by data-utils/synth_st/make_mix_spec.py in MELT-proj/preprocessing",
     )
-    y.add_argument("--base", default=str(RENDERED["anneal"]))
+    y.add_argument("--base", default=str(FALAR_OUT), help="the annealing config to add the collection to")
     y.add_argument("--out", default=str(SYNTH_OUT))
     y.add_argument("--root", default=SYNTH_ROOT, help="where the collection's Shar dirs are on the training host")
     y.add_argument(
@@ -1043,6 +1242,10 @@ def main() -> None:
         default=SYNTH_SNAPSHOT_EVERY,
         help="data.train_ds.snapshot_every_n_steps for the ~1,000-leaf graph (0 keeps the base value)",
     )
+    f = sub.add_parser("falar", help="add FalAR to the rendered annealing config (reads the rendered text)")
+    f.add_argument("--base", default=str(RENDERED["anneal"]))
+    f.add_argument("--out", default=str(FALAR_OUT))
+    f.add_argument("--quality", default=str(QUALITY), help="the quality histograms")
     s = sub.add_parser("sources", help="write Fondue-sources.yaml")
     s.add_argument("--datasets-root", default=os.environ.get("LOCAL_DATASETS_DIR"), required=False)
     s.add_argument("--scores-root", default=os.environ.get("LOCAL_ASR_SCORES_DIR"))
@@ -1055,9 +1258,11 @@ def main() -> None:
     r.add_argument("--gpus-per-node", type=int, default=4)
     r.add_argument("--cache", default=str(REPO_ROOT / "infra" / ".mix_weights_hours.json"))
     args = p.parse_args()
-    if args.cmd != "synth" and (not args.datasets_root or (args.cmd == "sources" and not args.scores_root)):
+    if args.cmd in ("sources", "render") and (
+        not args.datasets_root or (args.cmd == "sources" and not args.scores_root)
+    ):
         p.error("--datasets-root (and, for sources, --scores-root) or their environment variables are required")
-    {"sources": cmd_sources, "render": cmd_render, "synth": cmd_synth}[args.cmd](args)
+    {"sources": cmd_sources, "render": cmd_render, "falar": cmd_falar, "synth": cmd_synth}[args.cmd](args)
 
 
 if __name__ == "__main__":
