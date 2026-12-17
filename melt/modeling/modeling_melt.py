@@ -1880,12 +1880,17 @@ class MELTForCausalLM(MELTPreTrainedModel, GenerationMixin):
             source_tensor_mask=encoder_outputs_mask,  # not all encoder outputs are valid, this is used to filter them
         )
         if attention_mask is not None and encoder_outputs_mask is not None:
+            # Filter by the same mask as the embeddings above: with several audios in
+            # one sample, their valid frames are not one contiguous prefix of
+            # encoder_outputs_mask, and unfiltered indexing would read the first
+            # audio's padding (zeros) for the second, masking it out of attention.
             attention_mask = self._inject_tensor(
                 source_tensor=encoder_outputs_mask,
                 target_tensor=attention_mask,
                 inject_token_id=self.config.audio_token_id,
                 input_ids=input_ids,
                 source_lengths=audio_lengths,
+                source_tensor_mask=encoder_outputs_mask,
             )
         if labels is not None:
             labels = self._inject_tensor(
