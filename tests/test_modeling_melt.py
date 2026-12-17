@@ -1152,3 +1152,68 @@ class TestInjectTensorSequenceClassificationEosTokenId:
         instead of (hidden,), and `.expand(pad_len, hidden_size)` on that
         raised RuntimeError as soon as padding was needed."""
         assert self._call(eos_token_id=[5, 7]).shape == (2, 6, 4)
+
+
+# ============================================================================
+# MELTForCausalLM._merge_embeddings with several audios in one sample. Each audio's encoder
+# output is padded to a fixed window with its valid frames first (Whisper's
+# 30 s window), so the second audio's valid frames are not contiguous with the
+# first's. The attention mask must be filtered by encoder_outputs_mask like the
+# embeddings are; unfiltered, it read the first audio's padding for the second
+# audio and masked it out of attention entirely.
+# ============================================================================
+
+
+def _fake_merge_self(cls, inject_id: int) -> SimpleNamespace:
+    """A stand-in ``self`` carrying only what ``_merge_embeddings`` touches."""
+    fake_self = SimpleNamespace(
+        config=SimpleNamespace(audio_token_id=inject_id),
+        text_decoder=_FakeTextDecoderForInjectTensor(eos_token_id=0),
+        _eos_token_id=0,
+    )
+    fake_self._inject_tensor = lambda **kwargs: cls._inject_tensor(fake_self, **kwargs)
+    return fake_self
+
+
+class TestMergeEmbeddingsMultipleAudios:
+    INJECT_ID = 9
+
+    def _merge(self, input_ids, encoder_hidden_states, encoder_outputs_mask, audio_lengths):
+        cls = MELTForCausalLM
+        fake_self = _fake_merge_self(cls, self.INJECT_ID)
+        return cls._merge_embeddings(
+            fake_self,
+            decoder_input_embs=torch.zeros(*input_ids.shape, 4),
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_outputs_mask=encoder_outputs_mask,
+            audio_lengths=audio_lengths,
+            input_ids=input_ids,
+            attention_mask=torch.ones(input_ids.shape, dtype=torch.long),
+            labels=None,
+        )
+
+    def test_every_audio_is_attended_at_its_placeholder(self):
+        """Audio A (2 valid frames) then B (3), each padded to a 5-frame window."""
+        i = self.INJECT_ID
+        input_ids = torch.tensor([[1, i, 2, i, 3]])
+        hidden = torch.full((1, 10, 4), -1.0)  # padding frames are -1
+        hidden[0, 0:2] = 1.0  # A's valid frames
+        hidden[0, 5:8] = 2.0  # B's valid frames
+        mask = torch.tensor([[1, 1, 0, 0, 0, 1, 1, 1, 0, 0]])
+
+        embeds, attention_mask, _ = self._merge(input_ids, hidden, mask, torch.tensor([[2, 3]]))
+
+        assert embeds[0, :, 0].tolist() == [0.0, 1.0, 1.0, 0.0, 2.0, 2.0, 2.0, 0.0]
+        assert attention_mask.tolist() == [[1] * 8]
+
+    def test_one_audio_per_sample_is_unchanged(self):
+        """The single-audio (training) case: right-padded encoder outputs, left-padded merge."""
+        i = self.INJECT_ID
+        input_ids = torch.tensor([[1, i, 2], [1, i, 2]])
+        hidden = torch.ones(2, 3, 4)
+        mask = torch.tensor([[1, 0, 0], [1, 1, 1]])
+
+        embeds, attention_mask, _ = self._merge(input_ids, hidden, mask, torch.tensor([[1], [3]]))
+
+        assert embeds.shape == (2, 5, 4)
+        assert attention_mask.tolist() == [[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]]
