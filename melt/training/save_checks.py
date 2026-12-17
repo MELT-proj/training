@@ -16,12 +16,27 @@ with ``from_pretrained``.
 
 This module does not change how saving works.  It checks the result and, when
 weights are missing, says so loudly and prints the exact command to fix it.
+
+It also guards the saved processor's tokenizer.  Before transformers 5.28.0
+(huggingface/transformers#51737), ``LlamaTokenizer`` did not record ``legacy``
+in ``tokenizer_config.json``: a reload defaulted to ``legacy=False``, which
+rebuilds the Metaspace pre-tokenizer and drops the ``▁`` that training put
+after every special token (``<|im_start|>▁user`` reloads as
+``<|im_start|>user``).  Every consumer of the saved processor then prompts the
+model in a tokenization it was not trained on.  :func:`write_tokenizer_legacy`
+writes the value back and :func:`verify_saved_processor` checks the round trip.
 """
 
+import json
 import re
 from pathlib import Path
 
+from packaging.version import Version
+
+import transformers
+
 from ..logging_utils import get_logger
+from ..modeling import MELTProcessor
 
 
 logger = get_logger(__name__)
@@ -146,3 +161,131 @@ def verify_saved_weights(output_dir: str | Path) -> bool:
 
     logger.error(format_missing_weights_message(output_dir))
     return False
+
+
+# First transformers release whose LlamaTokenizer keeps ``legacy`` in
+# tokenizer_config.json (huggingface/transformers#51737).  A 5.28.0.dev build
+# compares lower and is reported too: not every dev build has the fix.
+TOKENIZER_LEGACY_FIXED_IN = Version("5.28.0")
+TOKENIZER_LEGACY_PR = "https://github.com/huggingface/transformers/pull/51737"
+TOKENIZER_LEGACY_WARNING_FILENAME = "TRANSFORMERS_TOKENIZER_LEGACY_WARNING.txt"
+
+
+def transformers_drops_tokenizer_legacy(version: str | None = None) -> bool:
+    """Return whether this transformers version omits ``legacy`` when saving a tokenizer."""
+    return Version(version or transformers.__version__) < TOKENIZER_LEGACY_FIXED_IN
+
+
+def format_tokenizer_legacy_warning(version: str | None = None) -> str:
+    """Build the operator-facing notice for a transformers version without the ``legacy`` fix."""
+    version = version or transformers.__version__
+    return "\n".join(
+        [
+            "=" * 78,
+            f"transformers {version} does not save the tokenizer's `legacy` flag.",
+            "=" * 78,
+            f"  Fixed in transformers {TOKENIZER_LEGACY_FIXED_IN} ({TOKENIZER_LEGACY_PR}).",
+            "",
+            "  LlamaTokenizer (EuroLLM, Llama, ...) leaves `legacy` out of",
+            "  tokenizer_config.json.  Reloading the saved processor then defaults to",
+            "  legacy=False, which changes how text after a special token is",
+            "  tokenized: `<|im_start|>▁user` becomes `<|im_start|>user`.  A model",
+            "  trained one way and prompted the other still answers fluently, only",
+            "  worse.",
+            "",
+            "  This run writes `legacy` into tokenizer_config.json itself after",
+            "  save_pretrained, and checks that the saved processor tokenizes like the",
+            "  one used in training.  Not covered: processors saved by other code with",
+            "  this transformers version, and the processor a run loads from",
+            "  model.ckpt -- check that one's tokenizer_config.json for `legacy`.",
+            "=" * 78,
+        ]
+    )
+
+
+def warn_if_transformers_drops_tokenizer_legacy(output_dir: str | Path | None = None) -> bool:
+    """Log a warning, and write a notice into ``output_dir``, when transformers lacks the ``legacy`` fix.
+
+    Returns ``True`` when the installed transformers version is affected.
+    """
+    if not transformers_drops_tokenizer_legacy():
+        return False
+    message = format_tokenizer_legacy_warning()
+    logger.warning(message)
+    if output_dir is not None:
+        (Path(output_dir) / TOKENIZER_LEGACY_WARNING_FILENAME).write_text(message + "\n", encoding="utf-8")
+    return True
+
+
+def write_tokenizer_legacy(tokenizer, output_dir: str | Path) -> bool:
+    """Record the in-memory tokenizer's ``legacy`` flag in ``output_dir/tokenizer_config.json``.
+
+    Only tokenizers with a boolean ``legacy`` attribute (the SentencePiece
+    family: Llama, T5, ...) are touched.  Returns ``True`` when the file changed.
+    """
+    legacy = getattr(tokenizer, "legacy", None)
+    if not isinstance(legacy, bool):
+        return False
+    path = Path(output_dir) / "tokenizer_config.json"
+    tokenizer_config = json.loads(path.read_text(encoding="utf-8"))
+    if tokenizer_config.get("legacy") is legacy:
+        return False
+    tokenizer_config["legacy"] = legacy
+    # The layout save_pretrained itself writes.
+    path.write_text(
+        json.dumps(tokenizer_config, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    logger.info(f"Wrote legacy={legacy} into {path}: transformers left it out")
+    return True
+
+
+def tokenizer_probes(tokenizer) -> list[str]:
+    """Return texts whose tokenization depends on how special tokens and whitespace are handled."""
+    audio_token = tokenizer.audio_token
+    probes = [
+        "Hello world.\nA second line,  with two spaces.",
+        f"{audio_token} hello{tokenizer.eos_token or ''}\nuser",
+    ]
+    if tokenizer.chat_template:
+        messages = [
+            {"role": "user", "content": f"Transcribe the audio: {audio_token}"},
+            {"role": "assistant", "content": "Hello world."},
+            {"role": "user", "content": "And now in French?"},
+        ]
+        probes.append(tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+    return probes
+
+
+def find_tokenizer_drift(expected, actual) -> list[str]:
+    """Describe every probe that ``actual`` tokenizes differently from ``expected``."""
+    drift = []
+    for probe in tokenizer_probes(expected):
+        for add_special_tokens in (True, False):
+            want = expected(probe, add_special_tokens=add_special_tokens)["input_ids"]
+            got = actual(probe, add_special_tokens=add_special_tokens)["input_ids"]
+            if want != got:
+                drift.append(
+                    f"{probe!r} (add_special_tokens={add_special_tokens}):\n"
+                    f"    training: {expected.convert_ids_to_tokens(want)}\n"
+                    f"    saved:    {actual.convert_ids_to_tokens(got)}"
+                )
+    return drift
+
+
+def verify_saved_processor(processor: MELTProcessor, output_dir: str | Path) -> None:
+    """Reload the processor saved in ``output_dir`` and check that it tokenizes like ``processor``.
+
+    Raises:
+        RuntimeError: when any probe tokenizes differently.  Unlike missing
+            weights, a drifted tokenizer has no visible symptom downstream -- the
+            model still answers fluently -- so this fails the job instead of
+            logging.  Call it after everything else is saved.
+    """
+    reloaded = MELTProcessor.from_pretrained(output_dir)
+    drift = find_tokenizer_drift(processor.tokenizer, reloaded.tokenizer)
+    if drift:
+        raise RuntimeError(
+            f"The processor saved in {output_dir} does not tokenize like the one used in training:\n"
+            + "\n".join(drift)
+        )
+    logger.info(f"Verified that the processor saved in {output_dir} tokenizes like the training one")
