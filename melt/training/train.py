@@ -42,7 +42,12 @@ from .config import (
     trainer_args_dict,
 )
 from .metrics import TrainingEvaluator
-from .save_checks import verify_saved_weights
+from .save_checks import (
+    verify_saved_processor,
+    verify_saved_weights,
+    warn_if_transformers_drops_tokenizer_legacy,
+    write_tokenizer_legacy,
+)
 from .setup import prepare_melt_config, prepare_processor
 from .trainer import MELTTrainer, count_trainable_parameters
 
@@ -414,6 +419,9 @@ def main(cfg: DictConfig) -> None:
     ## PROCESSOR SETUP
     ##########################
     processor = prepare_processor(cfg)
+    # Early, so the operator sees it before hours of training; the notice file
+    # is written next to the processor at save time.
+    warn_if_transformers_drops_tokenizer_legacy()
 
     ##########################
     ## MODEL PREPARATION
@@ -512,6 +520,8 @@ def main(cfg: DictConfig) -> None:
 
     if is_global_master:
         processor.save_pretrained(targs.output_dir)
+        write_tokenizer_legacy(processor.tokenizer, targs.output_dir)
+        warn_if_transformers_drops_tokenizer_legacy(targs.output_dir)
         config.save_pretrained(targs.output_dir)
 
         # Save config for reproducibility
@@ -524,6 +534,9 @@ def main(cfg: DictConfig) -> None:
         # directory.  Check, and report loudly if the weights are missing --
         # without failing the job, which really did complete.  See issue #91.
         verify_saved_weights(targs.output_dir)
+
+        # Last, so a failure leaves every file above on disk.
+        verify_saved_processor(processor, targs.output_dir)
 
 
 if __name__ == "__main__":

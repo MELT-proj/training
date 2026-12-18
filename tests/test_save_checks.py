@@ -1,4 +1,4 @@
-"""Tests for post-save weight verification (issue #91).
+"""Tests for post-save verification: weights (issue #91) and the saved tokenizer's `legacy` flag.
 
 A run that finishes under FSDP with SHARDED_STATE_DICT writes config and
 tokenizer files but no weights, and reports success.  These cover the check
@@ -6,17 +6,28 @@ that catches that, and -- just as important -- that it does not cry wolf on a
 correctly saved run whose weights are sharded across several safetensors files.
 """
 
+import json
 import logging
 
 import pytest
 
+from melt.modeling import MELTProcessor
+from melt.training import save_checks
 from melt.training.save_checks import (
     FSDP_SHARD_DIRNAME,
+    TOKENIZER_LEGACY_PR,
+    TOKENIZER_LEGACY_WARNING_FILENAME,
     find_saved_weights,
     find_sharded_checkpoint,
+    find_tokenizer_drift,
     format_missing_weights_message,
+    transformers_drops_tokenizer_legacy,
+    verify_saved_processor,
     verify_saved_weights,
+    warn_if_transformers_drops_tokenizer_legacy,
+    write_tokenizer_legacy,
 )
+from transformers import LlamaTokenizer, WhisperFeatureExtractor
 
 
 def _make_run_dir(tmp_path, weight_files=(), checkpoint_steps=()):
@@ -137,3 +148,114 @@ class TestVerifySavedWeights:
     def test_never_raises_even_with_no_directory(self, tmp_path):
         """The run completed; the check must not be what kills the job."""
         assert verify_saved_weights(tmp_path / "does-not-exist") is False
+
+
+_CHATML = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+)
+
+
+def _legacy_processor() -> MELTProcessor:
+    """A tiny ChatML processor built like prepare_processor's, on a legacy=True LlamaTokenizer (as EuroLLM's is).
+
+    Characters only, no merges: enough to see whether a ``▁`` follows a special token.
+    """
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "▁": 3}
+    for char in sorted(set("abcdefghijklmnopqrstuvwxyzAHT.,:?\n ")):
+        vocab.setdefault(char, len(vocab))
+    audio_tokens = {"audio_token": "<|audio|>", "audio_bos_token": "<|audio_bos|>", "audio_eos_token": "<|audio_eos|>"}
+    tokenizer = LlamaTokenizer(vocab=vocab, merges=[], legacy=True, extra_special_tokens=audio_tokens)
+    tokenizer.add_special_tokens(
+        {
+            "extra_special_tokens": [*audio_tokens.values(), "<|im_start|>"],
+            "eos_token": "<|im_end|>",
+            "pad_token": "</s>",
+        }
+    )
+    tokenizer.chat_template = _CHATML
+    return MELTProcessor(feature_extractor=WhisperFeatureExtractor(), tokenizer=tokenizer)
+
+
+def _set_saved_legacy(output_dir, value: bool | None) -> None:
+    path = output_dir / "tokenizer_config.json"
+    config = json.loads(path.read_text())
+    config.pop("legacy", None)
+    if value is not None:
+        config["legacy"] = value
+    path.write_text(json.dumps(config))
+
+
+class TestSavedTokenizerLegacy:
+    """transformers < 5.28.0 leaves ``legacy`` out of tokenizer_config.json (huggingface/transformers#51737)."""
+
+    def test_a_saved_config_without_legacy_reloads_with_different_tokens(self, tmp_path):
+        """The bug itself: the missing flag reloads as legacy=False and drops the ▁ after special tokens."""
+        processor = _legacy_processor()
+        processor.save_pretrained(tmp_path)
+        _set_saved_legacy(tmp_path, None)  # what transformers < 5.28.0 writes
+
+        reloaded = MELTProcessor.from_pretrained(tmp_path).tokenizer
+        assert reloaded.legacy is False
+        assert find_tokenizer_drift(processor.tokenizer, reloaded)
+        probe = "<|im_start|>user\n"
+        assert processor.tokenizer.tokenize(probe) == ["<|im_start|>", "▁", "u", "s", "e", "r", "\n"]
+        assert reloaded.tokenize(probe) == ["<|im_start|>", "u", "s", "e", "r", "\n"]
+
+    def test_writing_legacy_makes_the_saved_processor_tokenize_like_training(self, tmp_path):
+        processor = _legacy_processor()
+        processor.save_pretrained(tmp_path)
+        _set_saved_legacy(tmp_path, None)
+
+        assert write_tokenizer_legacy(processor.tokenizer, tmp_path) is True
+        assert json.loads((tmp_path / "tokenizer_config.json").read_text())["legacy"] is True
+        verify_saved_processor(processor, tmp_path)  # does not raise
+        assert write_tokenizer_legacy(processor.tokenizer, tmp_path) is False  # already there
+
+    def test_a_saved_legacy_that_disagrees_with_training_is_overwritten(self, tmp_path):
+        processor = _legacy_processor()
+        processor.save_pretrained(tmp_path)
+        _set_saved_legacy(tmp_path, False)
+
+        assert write_tokenizer_legacy(processor.tokenizer, tmp_path) is True
+        verify_saved_processor(processor, tmp_path)
+
+    def test_tokenizers_without_legacy_are_left_alone(self, tmp_path):
+        (tmp_path / "tokenizer_config.json").write_text("{}")
+        assert write_tokenizer_legacy(object(), tmp_path) is False
+        assert (tmp_path / "tokenizer_config.json").read_text() == "{}"
+
+    def test_verify_raises_and_shows_both_tokenizations_on_drift(self, tmp_path):
+        processor = _legacy_processor()
+        processor.save_pretrained(tmp_path)
+        _set_saved_legacy(tmp_path, False)
+
+        with pytest.raises(RuntimeError, match="does not tokenize like the one used in training") as excinfo:
+            verify_saved_processor(processor, tmp_path)
+        assert "training: ['<|im_start|>', '▁', 'u'" in str(excinfo.value)
+        assert "saved:    ['<|im_start|>', 'u'" in str(excinfo.value)
+
+
+class TestTransformersLegacyWarning:
+    @pytest.mark.parametrize(
+        ("version", "affected"),
+        [("5.16.1", True), ("5.27.1", True), ("5.28.0.dev0", True), ("5.28.0", False), ("5.30.2", False)],
+    )
+    def test_versions_before_5_28_0_are_affected(self, version, affected):
+        assert transformers_drops_tokenizer_legacy(version) is affected
+
+    def test_affected_version_warns_and_writes_the_notice(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(save_checks.transformers, "__version__", "5.16.1")
+        with caplog.at_level(logging.WARNING):
+            assert warn_if_transformers_drops_tokenizer_legacy(tmp_path) is True
+        notice = (tmp_path / TOKENIZER_LEGACY_WARNING_FILENAME).read_text()
+        assert "transformers 5.16.1" in notice
+        assert TOKENIZER_LEGACY_PR in notice
+        assert any(TOKENIZER_LEGACY_PR in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    def test_fixed_version_is_silent(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(save_checks.transformers, "__version__", "5.28.0")
+        with caplog.at_level(logging.WARNING):
+            assert warn_if_transformers_drops_tokenizer_legacy(tmp_path) is False
+        assert not (tmp_path / TOKENIZER_LEGACY_WARNING_FILENAME).exists()
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
