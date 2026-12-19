@@ -11,13 +11,17 @@ running MELT's text embedding, audio merge and decoder steps underneath.
 """
 
 import torch
+from dataclasses import dataclass, field
 from datasets import Dataset, DatasetDict, load_dataset
+from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
+from trl import DPOConfig
 from trl.trainer.dpo_trainer import DataCollatorForPreference
 
 from ..modeling import MELTForCausalLM, MELTProcessor
+from .config import expand_env_vars, trainer_args_dict
 
 
 class MELTDPOModel(nn.Module):
@@ -231,3 +235,109 @@ def prepare_dpo_dataset(dataset: Dataset, processor: MELTProcessor) -> Dataset:
         return {**row, "prompt": messages, "chat_template_kwargs": {"enable_thinking": False}}
 
     return dataset.map(transform)
+
+
+_DPO_FIELDS = frozenset(DPOConfig.__dataclass_fields__)
+_DROP_TRAINER_KEYS = frozenset(
+    {
+        "predict_with_generate",
+        "generation_max_length",
+        "generation_num_beams",
+        "generation_config",
+        "overwrite_output_dir",
+        "ddp_gradient_as_bucket_view",
+    }
+)
+# Present in melt.training.config's layered defaults; trainer_args_dict drops it
+# for Seq2SeqTrainingArguments, so DPO drops it the same way.
+_LEGACY_TRAINER_KEYS = frozenset({"group_by_length"})
+
+
+@dataclass(frozen=True)
+class DPOSection:
+    """The validated ``dpo:`` section of a DPO run config."""
+
+    path: str
+    train_split: str = "train"
+    eval_split: str | None = None
+    config: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_config(cls, section: DictConfig | dict | None) -> "DPOSection":
+        """Build from the ``dpo:`` config section; unknown keys are an error."""
+        if section is None:
+            values: dict = {}
+        elif isinstance(section, DictConfig):
+            values = OmegaConf.to_container(section, resolve=True)
+        else:
+            values = dict(section)
+        dataset = values.pop("dataset", None)
+        if isinstance(dataset, DictConfig):
+            dataset = OmegaConf.to_container(dataset, resolve=True)
+        if not isinstance(dataset, dict):
+            raise ValueError("dpo.dataset must be a mapping with a 'path' key")
+        unknown_dataset = sorted(set(dataset) - {"path", "train_split", "eval_split"})
+        if unknown_dataset:
+            raise ValueError(f"Unknown dpo.dataset.* key(s) {unknown_dataset}; expected path/train_split/eval_split")
+        path = dataset.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValueError("dpo.dataset.path is required and must be a non-empty string")
+        train_split = dataset.get("train_split", "train")
+        if not isinstance(train_split, str) or not train_split:
+            raise ValueError(f"dpo.dataset.train_split must be a non-empty string, got {train_split!r}")
+        eval_split = dataset.get("eval_split", None)
+        if eval_split is not None and (not isinstance(eval_split, str) or not eval_split):
+            raise ValueError(f"dpo.dataset.eval_split must be a string or null, got {eval_split!r}")
+        unknown = sorted(set(values) - _DPO_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown dpo.* key(s) {unknown}; expected DPOConfig fields")
+        return cls(path=path, train_split=train_split, eval_split=eval_split, config=values)
+
+
+def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
+    """Turn the ``trainer:`` and ``dpo:`` sections into a TRL ``DPOConfig``."""
+    model_cfg = cfg.get("model", None)
+    if model_cfg is not None and model_cfg.get("lora", None) is not None and model_cfg.lora.get("enabled", False):
+        raise ValueError("model.lora.enabled is not supported by DPO training: the adapter does not wrap PEFT")
+
+    trainer_cfg = cfg.get("trainer", {})
+    if isinstance(trainer_cfg, DictConfig):
+        raw_trainer = OmegaConf.to_container(trainer_cfg, resolve=True)
+    else:
+        raw_trainer = dict(trainer_cfg)
+    unknown = sorted(
+        key
+        for key in raw_trainer
+        if key not in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS and key not in _LEGACY_TRAINER_KEYS
+    )
+    if unknown:
+        raise ValueError(f"Unknown trainer.* key(s) {unknown}; expected DPOConfig fields")
+
+    trainer_args = trainer_args_dict(cfg)
+    values = {
+        key: (trainer_args[key] if key in trainer_args else value)
+        for key, value in raw_trainer.items()
+        if key in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS
+    }
+    merged = {**values, **section.config}
+
+    if merged.get("remove_unused_columns") is True:
+        raise ValueError("trainer.remove_unused_columns must be false: the audio column must reach the collator")
+    merged["remove_unused_columns"] = False
+    if merged.get("precompute_ref_log_probs"):
+        raise ValueError("precompute_ref_log_probs=true is not supported: it bypasses the audio collator")
+
+    output_dir = merged.pop("output_dir", raw_trainer.get("output_dir"))
+    if output_dir is None:
+        raise ValueError("trainer.output_dir is required")
+    output_dir = expand_env_vars(output_dir)
+
+    # TRL defaults bf16 to true; on a CPU-only host transformers rejects that
+    # unless use_cpu is set. On a GPU host this branch is a no-op.
+    bf16 = merged.get("bf16")
+    if bf16 is None:
+        bf16 = not merged.get("fp16", False)
+    if bf16 and "use_cpu" not in merged and not torch.cuda.is_available():
+        merged["use_cpu"] = True
+
+    return DPOConfig(output_dir=output_dir, **merged)

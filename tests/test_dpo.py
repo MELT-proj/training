@@ -13,8 +13,23 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import LlamaConfig, PreTrainedTokenizerFast, SeamlessM4TFeatureExtractor, Wav2Vec2BertConfig
 
 from datasets import Dataset
+from omegaconf import OmegaConf
+from transformers import (
+    LlamaConfig,
+    PreTrainedTokenizerFast,
+    SeamlessM4TFeatureExtractor,
+    Wav2Vec2BertConfig,
+)
+from trl import DPOConfig
 from melt.modeling import MELTConfig, MELTForCausalLM, MELTProcessor
-from melt.training.dpo import MELTDPOCollator, MELTDPOModel, load_dpo_dataset, prepare_dpo_dataset
+from melt.training.dpo import (
+    DPOSection,
+    MELTDPOCollator,
+    MELTDPOModel,
+    build_dpo_config,
+    load_dpo_dataset,
+    prepare_dpo_dataset,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -447,3 +462,66 @@ def test_missing_split_raises_naming_path_and_split(tmp_path):
 def test_load_returns_none_for_no_split(tmp_path):
     Dataset.from_list(_rows()[1:]).save_to_disk(tmp_path / "ds")
     assert load_dpo_dataset(tmp_path / "ds", None) is None
+
+
+def _cfg(trainer=None, model=None):
+    return OmegaConf.create(
+        {
+            "trainer": {"output_dir": "/tmp/out", "learning_rate": 1e-5, **(trainer or {})},
+            "model": {"lora": {"enabled": False}, **(model or {})},
+        }
+    )
+
+
+def test_section_reads_dataset_block_and_pass_through_keys():
+    section = DPOSection.from_config({"dataset": {"path": "/d", "eval_split": "val"}, "beta": 0.1, "loss_type": "ipo"})
+    assert (section.path, section.train_split, section.eval_split) == ("/d", "train", "val")
+    assert section.config == {"beta": 0.1, "loss_type": "ipo"}
+
+
+def test_unknown_dpo_key_raises():
+    with pytest.raises(ValueError, match="btta"):
+        DPOSection.from_config({"dataset": {"path": "/d"}, "btta": 0.1})
+
+
+def test_non_dpo_config_key_in_pass_through_raises():
+    with pytest.raises(ValueError, match="nope"):
+        build_dpo_config(_cfg(), DPOSection.from_config({"dataset": {"path": "/d"}, "nope": 1}))
+
+
+def test_config_fields_reach_dpo_config():
+    args = build_dpo_config(
+        _cfg(), DPOSection.from_config({"dataset": {"path": "/d"}, "beta": 0.1, "loss_type": "ipo", "max_length": 512})
+    )
+    assert (args.output_dir, args.beta, args.loss_type, args.max_length, args.learning_rate) == (
+        "/tmp/out",
+        0.1,
+        ["ipo"],
+        512,
+        1e-5,
+    )
+
+
+def test_keys_of_other_entrypoints_are_dropped_silently():
+    trainer = {k: True for k in ("predict_with_generate", "overwrite_output_dir", "ddp_gradient_as_bucket_view")}
+    trainer.update(generation_max_length=8, generation_num_beams=1)
+    assert (
+        build_dpo_config(_cfg(trainer), DPOSection.from_config({"dataset": {"path": "/d"}})).remove_unused_columns
+        is False
+    )
+
+
+def test_unknown_trainer_key_raises():
+    with pytest.raises(ValueError, match="fake_knob"):
+        build_dpo_config(_cfg({"fake_knob": 1}), DPOSection.from_config({"dataset": {"path": "/d"}}))
+
+
+@pytest.mark.parametrize("trainer", [{"remove_unused_columns": True}, {"precompute_ref_log_probs": True}])
+def test_refused_trainer_settings_raise(trainer):
+    with pytest.raises(ValueError, match=next(iter(trainer))):
+        build_dpo_config(_cfg(trainer), DPOSection.from_config({"dataset": {"path": "/d"}}))
+
+
+def test_lora_raises():
+    with pytest.raises(ValueError, match="lora"):
+        build_dpo_config(_cfg(model={"lora": {"enabled": True}}), DPOSection.from_config({"dataset": {"path": "/d"}}))
