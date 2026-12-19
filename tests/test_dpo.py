@@ -617,3 +617,45 @@ def test_resume_restores_the_weights(tmp_path):
     fresh = _trainer(tmp_path)
     fresh._load_from_checkpoint(str(ckpt))
     assert torch.equal(next(p for p in fresh.model.melt.audio_stack.adapter.parameters()), saved)
+
+
+def test_dry_run_prints_config_and_touches_no_model(monkeypatch, capsys):
+    from melt.training import train_dpo
+
+    monkeypatch.setenv("OUTPUT_DIR", "/tmp/out")
+    monkeypatch.setattr(train_dpo, "main", lambda cfg: pytest.fail("main must not run"))
+    cfg = train_dpo.load_layered_config(
+        ["--config", str(REPO_ROOT / "projects/dpo/dpo.yaml"), "--run.dry_run", "true"]
+    )
+    train_dpo.run(cfg)
+    assert "exp_name" in capsys.readouterr().out
+
+
+def test_run_refuses_a_config_without_a_checkpoint(monkeypatch):
+    from melt.training import train_dpo
+
+    monkeypatch.setenv("OUTPUT_DIR", "/tmp/out")
+    cfg = train_dpo.load_layered_config(
+        ["--config", str(REPO_ROOT / "projects/dpo/dpo.yaml"), "--dpo.dataset.path", "/nonexistent"]
+    )
+    with pytest.raises(ValueError, match="model.ckpt"):
+        train_dpo.run(cfg)
+
+
+def test_shipped_config_parses_and_is_accepted(monkeypatch):
+    from melt.training import train_dpo
+
+    monkeypatch.setenv("OUTPUT_DIR", "/tmp/out")
+    cfg = train_dpo.load_layered_config(
+        [
+            "--config",
+            str(REPO_ROOT / "projects/dpo/dpo.yaml"),
+            "--model.ckpt",
+            "/x",
+            "--dpo.dataset.path",
+            "/d",
+        ]
+    )
+    section = DPOSection.from_config(cfg.get("dpo"))
+    args = build_dpo_config(cfg, section)
+    assert args.remove_unused_columns is False and section.path == "/d"
