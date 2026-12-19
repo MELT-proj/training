@@ -644,14 +644,14 @@ def distillation_loss(
 
 
 def _generalized_jsd_loss():
-    """TRL's GKD divergence, imported lazily.
+    """TRL's GOLD generalized JSD divergence, imported lazily.
 
     Only this objective, not the standard training path, depends on TRL; see
-    pyproject.toml's ``distill`` extra for the pin and why it is 0.29.x.
+    pyproject.toml's ``distill`` extra for the pin.
     """
-    from trl.experimental.gkd import GKDTrainer
+    from trl.experimental.gold import GOLDTrainer
 
-    return GKDTrainer.generalized_jsd_loss
+    return GOLDTrainer.generalized_jsd_loss
 
 
 # ----------------------------------------------------------------------------
