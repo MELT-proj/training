@@ -18,10 +18,17 @@ from pathlib import Path
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from trl import DPOConfig
-from trl.trainer.dpo_trainer import DataCollatorForPreference
+from trl.trainer.dpo_trainer import DataCollatorForPreference, DPOTrainer
 
 from ..modeling import MELTForCausalLM, MELTProcessor
-from .config import expand_env_vars, trainer_args_dict
+from .config import expand_env_vars, save_config, trainer_args_dict
+from .save_checks import (
+    verify_saved_processor,
+    verify_saved_weights,
+    warn_if_transformers_drops_tokenizer_legacy,
+    write_tokenizer_legacy,
+)
+from .trainer import MELTTrainer
 
 
 class MELTDPOModel(nn.Module):
@@ -31,6 +38,10 @@ class MELTDPOModel(nn.Module):
         super().__init__()
         self._melt = melt
         self.last_aux_loss: torch.Tensor | None = None
+
+    @property
+    def melt(self) -> MELTForCausalLM:
+        return self._melt
 
     def get_input_embeddings(self):
         return self._melt.get_input_embeddings()
@@ -232,7 +243,13 @@ def prepare_dpo_dataset(dataset: Dataset, processor: MELTProcessor) -> Dataset:
             if processor.audio_bos_token not in content:
                 content = processor._surround_bos_eos_mm_tokens(content)
             messages.append({**message, "content": content})
-        return {**row, "prompt": messages, "chat_template_kwargs": {"enable_thinking": False}}
+        return {
+            **row,
+            "prompt": messages,
+            "chosen": [{"role": "assistant", "content": row["chosen"]}],
+            "rejected": [{"role": "assistant", "content": row["rejected"]}],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
 
     return dataset.map(transform)
 
@@ -341,3 +358,58 @@ def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
         merged["use_cpu"] = True
 
     return DPOConfig(output_dir=output_dir, **merged)
+
+
+class MELTDPOTrainer(DPOTrainer):
+    """TRL's ``DPOTrainer`` wired to MELT's optimizer groups, aux loss and saving."""
+
+    def __init__(
+        self,
+        model: MELTDPOModel,
+        ref_model: MELTDPOModel | None,
+        args: DPOConfig,
+        config: DictConfig,
+        processor: MELTProcessor,
+        **kwargs,
+    ):
+        self.config = config
+        self.processor = processor
+        super().__init__(model=model, ref_model=ref_model, args=args, **kwargs)
+
+    def create_optimizer(self, model=None):
+        return MELTTrainer.create_optimizer(self, model)
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        loss = super().compute_loss(
+            model,
+            inputs,
+            return_outputs=False,
+            num_items_in_batch=num_items_in_batch,
+        )
+        aux_loss = self.model.last_aux_loss
+        if aux_loss is not None:
+            loss = loss + self.model.melt.config.adapter_config.router_aux_loss_coef * aux_loss
+        if return_outputs:
+            return loss, None
+        return loss
+
+    def save_model(self, output_dir: str | None = None, _internal_call: bool = False):
+        if output_dir is None:
+            output_dir = self.args.output_dir
+        if not self.args.should_save:
+            return
+        output_dir = str(output_dir)
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        self.model.melt.save_pretrained(output_dir)
+        self.processor.save_pretrained(output_dir)
+        write_tokenizer_legacy(self.processor.tokenizer, output_dir)
+        warn_if_transformers_drops_tokenizer_legacy(output_dir)
+        self.model.melt.config.save_pretrained(output_dir)
+        save_config(self.config, str(Path(output_dir) / "training_config.yaml"))
+        verify_saved_weights(output_dir)
+        verify_saved_processor(self.processor, output_dir)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint: str, model=None):
+        if model is None:
+            model = self.model.melt
+        super()._load_from_checkpoint(resume_from_checkpoint, model=model)

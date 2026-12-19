@@ -4,6 +4,9 @@ Everything builds a tiny MELT model and tokenizer in-process, so nothing reaches
 the HuggingFace Hub.
 """
 
+import copy
+import inspect
+import math
 from pathlib import Path
 
 import numpy as np
@@ -26,10 +29,13 @@ from melt.training.dpo import (
     DPOSection,
     MELTDPOCollator,
     MELTDPOModel,
+    MELTDPOTrainer,
     build_dpo_config,
     load_dpo_dataset,
     prepare_dpo_dataset,
 )
+from melt.training.save_checks import verify_saved_processor, verify_saved_weights
+from trl.trainer.dpo_trainer import DPOTrainer
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -106,32 +112,20 @@ def _tokenizer() -> PreTrainedTokenizerFast:
     assert len(vocab) == LIMIT
     backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<pad>"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()
-    tokenizer = PreTrainedTokenizerFast(
+    return PreTrainedTokenizerFast(
         tokenizer_object=backend,
         pad_token="<pad>",
         bos_token="<s>",
         eos_token="</s>",
         chat_template=CHAT_TEMPLATE,
+        extra_special_tokens={
+            "audio_token": "<|audio|>",
+            "audio_bos_token": "<|audio_bos|>",
+            "audio_eos_token": "<|audio_eos|>",
+            "im_start_token": "<|im_start|>",
+            "im_end_token": "<|im_end|>",
+        },
     )
-    tokenizer.add_special_tokens(
-        {
-            "additional_special_tokens": [
-                "<|audio|>",
-                "<|audio_bos|>",
-                "<|audio_eos|>",
-                "<|im_start|>",
-                "<|im_end|>",
-            ]
-        }
-    )
-    specials = {
-        "audio_token": "<|audio|>",
-        "audio_bos_token": "<|audio_bos|>",
-        "audio_eos_token": "<|audio_eos|>",
-    }
-    for attr, token in specials.items():
-        setattr(tokenizer, attr, token)
-    return tokenizer
 
 
 def _processor() -> MELTProcessor:
@@ -525,3 +519,101 @@ def test_refused_trainer_settings_raise(trainer):
 def test_lora_raises():
     with pytest.raises(ValueError, match="lora"):
         build_dpo_config(_cfg(model={"lora": {"enabled": True}}), DPOSection.from_config({"dataset": {"path": "/d"}}))
+
+
+def _dpo_args(tmp_path, **over):
+    return DPOConfig(
+        output_dir=str(tmp_path),
+        use_cpu=True,
+        report_to=[],
+        remove_unused_columns=False,
+        dataset_num_proc=1,
+        gradient_checkpointing=False,
+        per_device_train_batch_size=2,
+        max_steps=2,
+        save_strategy="steps",
+        save_steps=1,
+        **over,
+    )
+
+
+def _trainer(tmp_path, adapter_type="mlp", **over):
+    processor = _processor()
+    cfg = OmegaConf.create({"optimization": {"adapter_lr": 1e-3, "adam_beta1": 0.9, "adam_beta2": 0.95}})
+    rows = _rows()
+    ds = prepare_dpo_dataset(Dataset.from_list([rows[0], rows[0] | {"audio": _audio(0.25, 3)}]), processor)
+    policy, reference = MELTDPOModel(_tiny_model(adapter_type=adapter_type)), None
+    reference = copy.deepcopy(policy)
+    return MELTDPOTrainer(
+        model=policy,
+        ref_model=reference,
+        args=_dpo_args(tmp_path, **over),
+        config=cfg,
+        processor=processor,
+        train_dataset=ds,
+        data_collator=MELTDPOCollator(processor, PAD),
+        processing_class=processor.tokenizer,
+    )
+
+
+def test_optimizer_has_one_group_per_trainable_component(tmp_path):
+    trainer = _trainer(tmp_path)
+    trainer.create_optimizer()
+    assert [g["lr"] for g in trainer.optimizer.param_groups] == [1e-3]  # only the adapter trains
+
+
+def test_loss_source_is_trl():
+    import melt.training.dpo as module
+
+    assert issubclass(MELTDPOTrainer, DPOTrainer)
+    code = "\n".join(line for line in inspect.getsource(module).splitlines() if not line.strip().startswith("#"))
+    assert "logsigmoid" not in code
+
+
+def test_training_runs_and_loss_is_finite(tmp_path):
+    trainer = _trainer(tmp_path)
+    assert math.isfinite(trainer.train().training_loss)
+
+
+def test_moe_adapter_adds_its_balancing_term(tmp_path):
+    plain = _trainer(tmp_path, adapter_type="moe")
+    policy = plain.model
+    inputs = plain.data_collator([plain.train_dataset[0]])
+    loss = plain.compute_loss(plain.model, dict(inputs))
+    aux = policy.last_aux_loss
+    assert aux is not None
+    trl_only = DPOTrainer.compute_loss(plain, plain.model, dict(inputs))
+    assert torch.allclose(loss, trl_only + 0.1 * aux, atol=1e-6)
+
+
+def test_mlp_adapter_adds_nothing(tmp_path):
+    trainer = _trainer(tmp_path)
+    inputs = trainer.data_collator([trainer.train_dataset[0]])
+    ours = trainer.compute_loss(trainer.model, dict(inputs))
+    trl_only = DPOTrainer.compute_loss(trainer, trainer.model, dict(inputs))
+    assert torch.equal(ours, trl_only)
+
+
+def test_saved_model_loads_back_identically(tmp_path):
+    trainer = _trainer(tmp_path)
+    out = tmp_path / "final"
+    trainer.save_model(str(out))
+    assert verify_saved_weights(out)
+    verify_saved_processor(trainer.processor, out)
+    assert (out / "training_config.yaml").is_file()
+    reloaded = MELTForCausalLM.from_pretrained(out)
+    reloaded_state = reloaded.state_dict()
+    for name, param in trainer.model.melt.named_parameters():
+        assert torch.equal(reloaded_state[name], param.detach())
+
+
+def test_resume_restores_the_weights(tmp_path):
+    trainer = _trainer(tmp_path)
+    trainer.train()
+    ckpt = sorted(tmp_path.glob("checkpoint-*"))[-1]
+    saved = next(p for p in trainer.model.melt.audio_stack.adapter.parameters()).detach().clone()
+    with torch.no_grad():
+        next(p for p in trainer.model.melt.audio_stack.adapter.parameters()).add_(1.0)
+    fresh = _trainer(tmp_path)
+    fresh._load_from_checkpoint(str(ckpt))
+    assert torch.equal(next(p for p in fresh.model.melt.audio_stack.adapter.parameters()), saved)
