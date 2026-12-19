@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import LlamaConfig, PreTrainedTokenizerFast, SeamlessM4TFeatureExtractor, Wav2Vec2BertConfig
 
 from datasets import Dataset
 from omegaconf import OmegaConf
@@ -391,6 +390,13 @@ def test_row_with_fully_truncated_completion_raises():
         MELTDPOCollator(_processor(), PAD, max_length=5)(examples)  # prompt alone is 5 tokens
 
 
+def test_batch_with_missing_audio_placeholder_raises():
+    examples = _examples()
+    examples[1]["prompt_ids"] = [BOS, AUDIO_BOS, AUDIO_EOS, 5, 6]
+    with pytest.raises(ValueError, match="row 1"):
+        MELTDPOCollator(_processor(), PAD)(examples)
+
+
 def _rows():
     return [
         {
@@ -524,6 +530,26 @@ def test_lora_raises():
         build_dpo_config(_cfg(model={"lora": {"enabled": True}}), DPOSection.from_config({"dataset": {"path": "/d"}}))
 
 
+@pytest.mark.parametrize("where", ["trainer", "dpo"])
+def test_keep_end_truncation_is_refused(where):
+    if where == "trainer":
+        cfg = _cfg({"truncation_mode": "keep_end"})
+        section = DPOSection.from_config({"dataset": {"path": "/d"}})
+    else:
+        cfg = _cfg()
+        section = DPOSection.from_config({"dataset": {"path": "/d"}, "truncation_mode": "keep_end"})
+    with pytest.raises(ValueError, match="keep_start"):
+        build_dpo_config(cfg, section)
+
+
+def test_same_key_in_trainer_and_dpo_raises():
+    with pytest.raises(ValueError, match="max_length"):
+        build_dpo_config(
+            _cfg({"max_length": 1024}),
+            DPOSection.from_config({"dataset": {"path": "/d"}, "max_length": 512}),
+        )
+
+
 def _dpo_args(tmp_path, **over):
     return DPOConfig(
         output_dir=str(tmp_path),
@@ -563,6 +589,24 @@ def test_optimizer_has_one_group_per_trainable_component(tmp_path):
     trainer = _trainer(tmp_path)
     trainer.create_optimizer()
     assert [g["lr"] for g in trainer.optimizer.param_groups] == [1e-3]  # only the adapter trains
+
+
+def test_trainer_requires_explicit_ref_model(tmp_path):
+    processor = _processor()
+    cfg = OmegaConf.create({"optimization": {"adapter_lr": 1e-3, "adam_beta1": 0.9, "adam_beta2": 0.95}})
+    rows = _rows()
+    ds = prepare_dpo_dataset(Dataset.from_list([rows[0]]), processor)
+    with pytest.raises(ValueError, match="ref_model"):
+        MELTDPOTrainer(
+            model=MELTDPOModel(_tiny_model()),
+            ref_model=None,
+            args=_dpo_args(tmp_path),
+            config=cfg,
+            processor=processor,
+            train_dataset=ds,
+            data_collator=MELTDPOCollator(processor, PAD),
+            processing_class=processor.tokenizer,
+        )
 
 
 def test_loss_source_is_trl():

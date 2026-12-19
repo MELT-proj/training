@@ -142,12 +142,7 @@ def main(cfg: DictConfig) -> None:
     # Validate the DPO config before any model loads.
     section = DPOSection.from_config(cfg.get("dpo"))
     args = build_dpo_config(cfg, section)
-
-    processor = prepare_processor(cfg)
-    model, _, _, processor = prepare_model(cfg, args, processor)
-    policy = MELTDPOModel(model)
-    reference = copy.deepcopy(policy)
-    train_dataset, eval_dataset = _load_datasets(section, processor)
+    trainer = build_trainer(cfg, args, section)
 
     dict_cfg = config_to_dict(cfg)
     dict_cfg |= {
@@ -162,24 +157,6 @@ def main(cfg: DictConfig) -> None:
             name=cfg.run.get("exp_name", None),
         )
         wandb.config.update({"slurm_job_id": os.environ.get("SLURM_JOB_ID", "NOSLURM")}, allow_val_change=True)
-
-    collator = MELTDPOCollator(
-        processor,
-        processor.tokenizer.pad_token_id,
-        max_length=args.max_length,
-        truncation_mode=args.truncation_mode,
-    )
-    trainer = MELTDPOTrainer(
-        model=policy,
-        ref_model=reference,
-        args=args,
-        config=cfg,
-        processor=processor,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        data_collator=collator,
-        processing_class=processor.tokenizer,
-    )
 
     checkpoint = _resolve_checkpoint(cfg, args)
     train_result = trainer.train(resume_from_checkpoint=checkpoint)

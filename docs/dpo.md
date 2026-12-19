@@ -38,7 +38,14 @@ row.
 
 `max_length` counts text tokens only; audio frames are added on top of the
 decoder sequence. Keep it above the longest prompt + response in the dataset,
-or check with the preflight below.
+or check with the preflight below. `truncation_mode` must be `keep_start`:
+`keep_end` truncates from the start and would drop the `<|audio|>` placeholder
+while the audio features remain in the batch, silently ignoring the audio.
+
+For conversational prompts, the trained completion is what TRL cuts after the
+common prefix between the prompt and prompt+response tokenisations: the
+assistant turn header and the end-of-turn token are part of that completion,
+not only the response text.
 
 ## Running
 
@@ -88,6 +95,12 @@ steps.
 - One `<\|audio\|>` per prompt, 16 kHz audio, no resampling.
 - `max_length` counts text tokens only; audio frames extend the decoder
   sequence.
+- `truncation_mode` must be `keep_start` (see above).
+- `trainer.weight_decay`, `trainer.optim` and `trainer.adam_epsilon` are
+  ignored: the optimizer is the AdamW built by `MELTTrainer.create_optimizer`
+  with the per-component learning rates.
+- With a MoE adapter, the training loss includes the router balancing term but
+  the evaluation loss does not.
 
 ## Preflight on the real dataset
 

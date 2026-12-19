@@ -93,6 +93,10 @@ class MELTDPOModel(nn.Module):
         # The merged sequence is left-padded to M >= W; the last W columns align
         # with the token grid where the completion tokens sit.
         width = input_ids.shape[1]
+        assert hidden.shape[1] >= width, (
+            f"merged hidden width {hidden.shape[1]} is smaller than the token grid width {width}; "
+            "a batch whose rows all have zero audio frames would shift every prediction by one"
+        )
         return BaseModelOutputWithPast(last_hidden_state=hidden[:, -width:])
 
     def forward(self, *args, **kwargs):
@@ -158,6 +162,16 @@ class MELTDPOCollator(DataCollatorForPreference):
         features_attention_mask = audio_inputs.get("features_attention_mask")
         if features_attention_mask is not None:
             batch["features_attention_mask"] = torch.cat([features_attention_mask, features_attention_mask])
+
+        for batch_index in range(batch["input_ids"].shape[0]):
+            placeholder_count = int((batch["input_ids"][batch_index] == self.processor.audio_token_id).sum())
+            if placeholder_count != 1:
+                example_index = batch_index % n
+                response = "chosen" if batch_index < n else "rejected"
+                raise ValueError(
+                    f"row {example_index} ({response}): input_ids must contain exactly one audio placeholder, "
+                    f"got {placeholder_count}"
+                )
         return {k: v for k, v in batch.items() if torch.is_tensor(v)}
 
 
@@ -339,8 +353,16 @@ def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
         for key, value in raw_trainer.items()
         if key in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS
     }
+    overlap = sorted(set(values) & set(section.config))
+    if overlap:
+        raise ValueError(f"Key(s) {overlap} are set in both trainer: and dpo:; set each key in one place")
     merged = {**values, **section.config}
 
+    if merged.get("truncation_mode", "keep_start") != "keep_start":
+        raise ValueError(
+            "truncation_mode must be 'keep_start': 'keep_end' truncates from the start, which can drop the "
+            "<|audio|> placeholder while the audio features stay in the batch, silently ignoring the audio"
+        )
     if merged.get("remove_unused_columns") is True:
         raise ValueError("trainer.remove_unused_columns must be false: the audio column must reach the collator")
     merged["remove_unused_columns"] = False
@@ -375,11 +397,18 @@ class MELTDPOTrainer(DPOTrainer):
         processor: MELTProcessor,
         **kwargs,
     ):
+        if ref_model is None:
+            raise ValueError(
+                "ref_model must be provided: DPO needs an explicit reference copy of the starting checkpoint, "
+                "and TRL's default loader cannot construct a MELT model"
+            )
         self.config = config
         self.processor = processor
         super().__init__(model=model, ref_model=ref_model, args=args, **kwargs)
 
     def create_optimizer(self, model=None):
+        # Relies on self.model being the bare adapter, which holds because
+        # transformers creates the optimizer before wrapping the model for DDP.
         return MELTTrainer.create_optimizer(self, model)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
