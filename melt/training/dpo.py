@@ -10,15 +10,17 @@ adapter that gives the fused head the two-entry interface it expects while
 running MELT's text embedding, audio merge and decoder steps underneath.
 """
 
-import torch
 from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
 from datasets import Dataset, DatasetDict, load_dataset
 from omegaconf import DictConfig, OmegaConf
-from pathlib import Path
 from torch import nn
-from transformers.modeling_outputs import BaseModelOutputWithPast
 from trl import DPOConfig
 from trl.trainer.dpo_trainer import DataCollatorForPreference, DPOTrainer
+
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from ..modeling import MELTForCausalLM, MELTProcessor
 from .config import expand_env_vars, save_config, trainer_args_dict
@@ -170,10 +172,7 @@ def load_dpo_dataset(path: str | Path, split: str | None) -> Dataset | None:
     if split is None:
         return None
     path = Path(path)
-    if (path / "state.json").is_file():
-        loaded = Dataset.load_from_disk(str(path))
-    else:
-        loaded = load_dataset(str(path))
+    loaded = Dataset.load_from_disk(str(path)) if (path / "state.json").is_file() else load_dataset(str(path))
     if isinstance(loaded, DatasetDict):
         if split not in loaded:
             raise FileNotFoundError(f"Split {split!r} not found in dataset at {path}")
@@ -189,11 +188,15 @@ def _validate_dpo_row(row: dict, index: int, processor: MELTProcessor) -> bool:
     if isinstance(prompt, str):
         conversational = False
         texts = [prompt]
-    elif isinstance(prompt, list) and prompt and all(
-        isinstance(message, dict)
-        and isinstance(message.get("role"), str)
-        and isinstance(message.get("content"), str)
-        for message in prompt
+    elif (
+        isinstance(prompt, list)
+        and prompt
+        and all(
+            isinstance(message, dict)
+            and isinstance(message.get("role"), str)
+            and isinstance(message.get("content"), str)
+            for message in prompt
+        )
     ):
         conversational = True
         texts = [message["content"] for message in prompt]
@@ -332,7 +335,7 @@ def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
 
     trainer_args = trainer_args_dict(cfg)
     values = {
-        key: (trainer_args[key] if key in trainer_args else value)
+        key: trainer_args.get(key, value)
         for key, value in raw_trainer.items()
         if key in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS
     }
