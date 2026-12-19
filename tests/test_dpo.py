@@ -13,7 +13,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import LlamaConfig, PreTrainedTokenizerFast, SeamlessM4TFeatureExtractor, Wav2Vec2BertConfig
 
 from melt.modeling import MELTConfig, MELTForCausalLM, MELTProcessor
-from melt.training.dpo import MELTDPOModel
+from melt.training.dpo import MELTDPOCollator, MELTDPOModel
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -119,10 +119,11 @@ def _tokenizer() -> PreTrainedTokenizerFast:
 
 
 def _processor() -> MELTProcessor:
-    # w2v-BERT's feature extractor is SeamlessM4TFeatureExtractor; stride=1 keeps
-    # its output feature width at feature_size=80, matching FEATURE_DIM above.
+    # w2v-BERT's feature extractor is SeamlessM4TFeatureExtractor; feature_size=40
+    # with stride=2 keeps its output feature width at FEATURE_DIM=80 and its
+    # attention mask non-empty.
     return MELTProcessor(
-        feature_extractor=SeamlessM4TFeatureExtractor(feature_size=FEATURE_DIM, stride=1),
+        feature_extractor=SeamlessM4TFeatureExtractor(feature_size=40, num_mel_bins=40, stride=2),
         tokenizer=_tokenizer(),
     )
 
@@ -311,3 +312,67 @@ def test_forward_without_fused_head_raises_clearly():
 def test_attributes_read_through_to_the_melt_model():
     policy = MELTDPOModel(m := _tiny_model())
     assert policy.config is m.config and policy.text_decoder is m.text_decoder
+
+
+def _examples():
+    return [
+        {
+            "prompt_ids": [BOS, AUDIO_BOS, AUDIO, AUDIO_EOS, 5],
+            "chosen_ids": [20, EOS],
+            "rejected_ids": [21, 22, EOS],
+            "audio": _audio(1.0, 0),
+        },
+        {
+            "prompt_ids": [BOS, AUDIO_BOS, AUDIO, AUDIO_EOS, 5, 6],
+            "chosen_ids": [23, EOS],
+            "rejected_ids": [24, EOS],
+            "audio": _audio(0.5, 1),
+        },
+    ]
+
+
+def test_batch_order_is_chosen_then_rejected():
+    batch = MELTDPOCollator(_processor(), PAD)(examples := _examples())
+    assert batch["input_ids"].shape[0] == 4
+    assert batch["input_ids"][0, :7].tolist() == examples[0]["prompt_ids"] + examples[0]["chosen_ids"]
+    assert batch["input_ids"][2, :8].tolist() == examples[0]["prompt_ids"] + examples[0]["rejected_ids"]
+
+
+def test_audio_is_duplicated_in_batch_order():
+    collator = MELTDPOCollator(_processor(), PAD)
+    batch = collator(_examples())
+    feats, _ = collator.processor._process_audio(
+        [[e["audio"]["array"]] for e in _examples()],
+        True,
+        {"sampling_rate": 16000, "return_attention_mask": True, "return_tensors": "pt"},
+    )
+    assert torch.equal(batch["input_features"][:2], feats["input_features"]) and torch.equal(
+        batch["input_features"][2:], feats["input_features"]
+    )
+    assert batch["input_features"].shape[0] == batch["input_ids"].shape[0]
+
+
+def test_only_tensors_remain_in_the_batch():
+    batch = MELTDPOCollator(_processor(), PAD)(_examples())
+    assert set(batch) == {"input_ids", "attention_mask", "completion_mask", "input_features", "features_attention_mask"}
+    assert all(torch.is_tensor(v) for v in batch.values())
+
+
+def test_wrong_sampling_rate_raises():
+    examples = _examples()
+    examples[1]["audio"]["sampling_rate"] = 8000
+    with pytest.raises(ValueError, match="row 1.*8000"):
+        MELTDPOCollator(_processor(), PAD)(examples)
+
+
+def test_missing_audio_raises_naming_the_row():
+    examples = _examples()
+    examples[1]["audio"] = None
+    with pytest.raises(ValueError, match="row 1"):
+        MELTDPOCollator(_processor(), PAD)(examples)
+
+
+def test_row_with_fully_truncated_completion_raises():
+    examples = _examples()
+    with pytest.raises(ValueError, match="row 0"):
+        MELTDPOCollator(_processor(), PAD, max_length=5)(examples)  # prompt alone is 5 tokens

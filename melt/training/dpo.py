@@ -13,8 +13,9 @@ running MELT's text embedding, audio merge and decoder steps underneath.
 import torch
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
+from trl.trainer.dpo_trainer import DataCollatorForPreference
 
-from ..modeling import MELTForCausalLM
+from ..modeling import MELTForCausalLM, MELTProcessor
 
 
 class MELTDPOModel(nn.Module):
@@ -88,3 +89,54 @@ class MELTDPOModel(nn.Module):
             if name == "_melt":
                 raise
             return getattr(self._melt, name)
+
+
+class MELTDPOCollator(DataCollatorForPreference):
+    """TRL's preference collator plus featurised audio for each row.
+
+    Examples carry ``prompt_ids``, ``chosen_ids``, ``rejected_ids`` and an
+    ``audio`` dict (16 kHz). The audio features are duplicated in step with
+    TRL's ``[chosen, rejected]`` batch order.
+    """
+
+    def __init__(
+        self,
+        processor: MELTProcessor,
+        pad_token_id: int,
+        max_length: int | None = None,
+        truncation_mode: str = "keep_start",
+    ):
+        super().__init__(pad_token_id=pad_token_id, max_length=max_length, truncation_mode=truncation_mode)
+        self.processor = processor
+
+    def __call__(self, examples: list[dict]) -> dict[str, torch.Tensor]:
+        for i, example in enumerate(examples):
+            audio = example.get("audio")
+            if not audio:
+                raise ValueError(f"row {i}: missing audio")
+            sampling_rate = audio.get("sampling_rate")
+            if sampling_rate != 16000:
+                raise ValueError(f"row {i}: sampling_rate must be 16000, got {sampling_rate}")
+            array = audio.get("array")
+            if array is None or len(array) == 0:
+                raise ValueError(f"row {i}: missing audio")
+
+        batch = super().__call__(examples)
+        n = len(examples)
+        for i in range(n):
+            if int(batch["completion_mask"][i].sum()) == 0:
+                raise ValueError(f"row {i}: no completion token survives max_length")
+            if int(batch["completion_mask"][n + i].sum()) == 0:
+                raise ValueError(f"row {i}: no completion token survives max_length")
+
+        audio_inputs, _ = self.processor._process_audio(
+            [[example["audio"]["array"]] for example in examples],
+            is_batched=True,
+            audio_kwargs={"sampling_rate": 16000, "return_attention_mask": True, "return_tensors": "pt"},
+        )
+        input_features = audio_inputs["input_features"]
+        batch["input_features"] = torch.cat([input_features, input_features])
+        features_attention_mask = audio_inputs.get("features_attention_mask")
+        if features_attention_mask is not None:
+            batch["features_attention_mask"] = torch.cat([features_attention_mask, features_attention_mask])
+        return {k: v for k, v in batch.items() if torch.is_tensor(v)}
