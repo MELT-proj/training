@@ -11,6 +11,8 @@ running MELT's text embedding, audio merge and decoder steps underneath.
 """
 
 import torch
+from datasets import Dataset, DatasetDict, load_dataset
+from pathlib import Path
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from trl.trainer.dpo_trainer import DataCollatorForPreference
@@ -140,3 +142,92 @@ class MELTDPOCollator(DataCollatorForPreference):
         if features_attention_mask is not None:
             batch["features_attention_mask"] = torch.cat([features_attention_mask, features_attention_mask])
         return {k: v for k, v in batch.items() if torch.is_tensor(v)}
+
+
+def load_dpo_dataset(path: str | Path, split: str | None) -> Dataset | None:
+    """Load one split of an HF preference dataset, or ``None`` when no split is requested.
+
+    A directory saved with ``Dataset.save_to_disk`` (it has ``state.json``) is
+    loaded with ``Dataset.load_from_disk``; anything else goes through
+    ``datasets.load_dataset``. A missing split raises ``FileNotFoundError``
+    naming the path and the split.
+    """
+    if split is None:
+        return None
+    path = Path(path)
+    if (path / "state.json").is_file():
+        loaded = Dataset.load_from_disk(str(path))
+    else:
+        loaded = load_dataset(str(path))
+    if isinstance(loaded, DatasetDict):
+        if split not in loaded:
+            raise FileNotFoundError(f"Split {split!r} not found in dataset at {path}")
+        return loaded[split]
+    if split != "train":
+        raise FileNotFoundError(f"Split {split!r} not found in dataset at {path}")
+    return loaded
+
+
+def _validate_dpo_row(row: dict, index: int, processor: MELTProcessor) -> bool:
+    """Validate one row; return whether its prompt is conversational."""
+    prompt = row.get("prompt")
+    if isinstance(prompt, str):
+        conversational = False
+        texts = [prompt]
+    elif isinstance(prompt, list) and prompt and all(
+        isinstance(message, dict)
+        and isinstance(message.get("role"), str)
+        and isinstance(message.get("content"), str)
+        for message in prompt
+    ):
+        conversational = True
+        texts = [message["content"] for message in prompt]
+    else:
+        raise ValueError(f"row {index}: prompt must be a string or a list of role/content message dicts")
+
+    audio_count = sum(text.count(processor.audio_token) for text in texts)
+    if audio_count != 1:
+        raise ValueError(f"row {index}: prompt must contain exactly one {processor.audio_token}, got {audio_count}")
+
+    for column in ("chosen", "rejected"):
+        value = row.get(column)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"row {index}: {column} must be a non-empty string")
+    return conversational
+
+
+def prepare_dpo_dataset(dataset: Dataset, processor: MELTProcessor) -> Dataset:
+    """Validate a preference dataset and wrap each prompt's audio placeholder.
+
+    Conversational prompts also get ``chat_template_kwargs = {"enable_thinking": False}``
+    so TRL renders the chat template the way MELT's own data pipeline does.
+    """
+    required = ("prompt", "chosen", "rejected", "audio")
+    missing = [column for column in required if column not in dataset.column_names]
+    if missing:
+        raise ValueError(f"row 0: dataset is missing required column(s) {missing}")
+
+    conversational_flags = []
+    for i, row in enumerate(dataset):
+        conversational_flags.append(_validate_dpo_row(row, i, processor))
+    has_conversational = any(conversational_flags)
+
+    def transform(row: dict) -> dict:
+        prompt = row["prompt"]
+        if isinstance(prompt, str):
+            text = prompt
+            if processor.audio_bos_token not in text:
+                text = processor._surround_bos_eos_mm_tokens(text)
+            out = {**row, "prompt": text}
+            if has_conversational:
+                out["chat_template_kwargs"] = {}
+            return out
+        messages = []
+        for message in prompt:
+            content = message["content"]
+            if processor.audio_bos_token not in content:
+                content = processor._surround_bos_eos_mm_tokens(content)
+            messages.append({**message, "content": content})
+        return {**row, "prompt": messages, "chat_template_kwargs": {"enable_thinking": False}}
+
+    return dataset.map(transform)

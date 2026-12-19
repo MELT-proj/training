@@ -12,8 +12,9 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import LlamaConfig, PreTrainedTokenizerFast, SeamlessM4TFeatureExtractor, Wav2Vec2BertConfig
 
+from datasets import Dataset
 from melt.modeling import MELTConfig, MELTForCausalLM, MELTProcessor
-from melt.training.dpo import MELTDPOCollator, MELTDPOModel
+from melt.training.dpo import MELTDPOCollator, MELTDPOModel, load_dpo_dataset, prepare_dpo_dataset
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -376,3 +377,73 @@ def test_row_with_fully_truncated_completion_raises():
     examples = _examples()
     with pytest.raises(ValueError, match="row 0"):
         MELTDPOCollator(_processor(), PAD, max_length=5)(examples)  # prompt alone is 5 tokens
+
+
+def _rows():
+    return [
+        {
+            "prompt": [{"role": "user", "content": "<|audio|> Transcribe."}],
+            "chosen": "hello world",
+            "rejected": "hello there",
+            "audio": _audio(0.5, 0),
+        },
+        {
+            "prompt": "<|audio|> Transcribe.",
+            "chosen": "hello world",
+            "rejected": "hello there",
+            "audio": _audio(0.5, 1),
+        },
+    ]
+
+
+def test_conversational_prompt_is_wrapped_and_gets_template_kwargs():
+    ds = prepare_dpo_dataset(Dataset.from_list(_rows()[:1]), _processor())
+    assert ds[0]["prompt"][0]["content"] == "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
+    assert ds[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_string_prompt_is_wrapped_and_gets_no_template_kwargs():
+    ds = prepare_dpo_dataset(Dataset.from_list(_rows()[1:]), _processor())
+    assert ds[0]["prompt"] == "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
+    assert "chat_template_kwargs" not in ds.column_names
+
+
+def test_already_wrapped_prompt_is_left_alone():
+    rows = _rows()[:1]
+    rows[0]["prompt"][0]["content"] = "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
+    assert (
+        prepare_dpo_dataset(Dataset.from_list(rows), _processor())[0]["prompt"][0]["content"]
+        == rows[0]["prompt"][0]["content"]
+    )
+
+
+@pytest.mark.parametrize(
+    "bad, message",
+    [
+        (
+            {"prompt": "<|audio|> a <|audio|> b", "chosen": "x", "rejected": "y", "audio": _audio(0.1, 0)},
+            "exactly one",
+        ),
+        (
+            {"prompt": "no placeholder", "chosen": "x", "rejected": "y", "audio": _audio(0.1, 0)},
+            "exactly one",
+        ),
+        ({"prompt": "<|audio|>", "chosen": "", "rejected": "y", "audio": _audio(0.1, 0)}, "row 0"),
+        ({"prompt": [{"content": "no role"}], "chosen": "x", "rejected": "y", "audio": _audio(0.1, 0)}, "row 0"),
+        ({"prompt": "<|audio|>", "chosen": "x", "rejected": "y"}, "row 0"),
+    ],
+)
+def test_bad_rows_raise_naming_the_row(bad, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_dpo_dataset(Dataset.from_list([bad]), _processor())
+
+
+def test_missing_split_raises_naming_path_and_split(tmp_path):
+    Dataset.from_list(_rows()[1:]).save_to_disk(tmp_path / "ds")
+    with pytest.raises(FileNotFoundError, match="nosuch"):
+        load_dpo_dataset(tmp_path / "ds", "nosuch")
+
+
+def test_load_returns_none_for_no_split(tmp_path):
+    Dataset.from_list(_rows()[1:]).save_to_disk(tmp_path / "ds")
+    assert load_dpo_dataset(tmp_path / "ds", None) is None
