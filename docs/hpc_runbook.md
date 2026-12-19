@@ -121,10 +121,15 @@ so the site-file default resolves to a stack matching `main`:
 |---|---|---|---|---|
 | `melt_cuda126.sif` → `…_tf5.sif` | 2.0.0a3 | 0.11.0 | 5.16.1 | **yes — the default** |
 | `melt_cuda126_tf5.sif` | 2.0.0a3 | 0.11.0 | 5.16.1 | yes (same file) |
+| `melt_cuda126_trl120.sif` | 2.0.0a3 | 0.11.0 | 5.16.1 | **trial — unpromoted; TRL 1.20.x, datasets 5.2.0 (needed by `feat/dpo-training`)** |
 | `melt_cuda126_lhotse2_td.sif` | 2.0.0a3 | 0.11.0 | 4.57.1 | **no — pre-transformers5, superseded 2026-09-01** |
 | `melt_cuda126_pre-transformers5-20260901.sif` | 2.0.0a3 | 0.11.0 | 4.57.1 | no — the image retired by the 2026-09-01 promotion, kept for reference only |
 | `melt_cuda126_pre-lhotse2-20260804.sif` | 1.32.2 | absent | — | no — kept for reference only |
 | `melt_cuda126_pre-devel-20260411.sif` | — | — | — | no — kept for reference only |
+
+`melt_cuda126_trl120.sif` is the TRL 1.20.x / datasets 5.2.0 trial image. It
+is unpromoted: the `melt_cuda126.sif` symlink moves to it only after the DPO
+acceptance run on it has passed.
 
 `pyproject.toml` pins `transformers>=5.16,<6` (bumped from 4.57.1 in commit
 `47ae271`), which only the promoted image satisfies. Any script or doc that
