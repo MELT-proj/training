@@ -5,8 +5,11 @@ the HuggingFace Hub.
 """
 
 import copy
+import importlib.util
 import inspect
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -659,3 +662,67 @@ def test_shipped_config_parses_and_is_accepted(monkeypatch):
     section = DPOSection.from_config(cfg.get("dpo"))
     args = build_dpo_config(cfg, section)
     assert args.remove_unused_columns is False and section.path == "/d"
+
+
+def _preflight_module():
+    spec = importlib.util.spec_from_file_location("preflight", REPO_ROOT / "projects/dpo/preflight.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _tokenize_ids(tokenizer, prompt, **kw):
+    from trl.data_utils import _tokenize
+
+    return _tokenize(tokenizer, prompt, **kw)["input_ids"]
+
+
+def test_preflight_counts_trimmed_prompts_and_lengths():
+    preflight = _preflight_module().preflight
+    processor = _processor()
+    rows = _rows()[:1] * 3
+    report = preflight(Dataset.from_list(rows), processor, max_length=None)
+    assert report["rows"] == 3 and report["identical_pairs"] == 0
+    prepared = prepare_dpo_dataset(Dataset.from_list(rows), processor)
+    expected = max(
+        len(_tokenize_ids(processor.tokenizer, row["prompt"], add_generation_prompt=True))
+        for row in prepared
+    )
+    assert report["max_prompt_tokens"] == expected
+    assert report["trimmed_prompt_rows"] == 0
+
+
+def test_preflight_reports_identical_pairs():
+    preflight = _preflight_module().preflight
+    rows = _rows()[:1]
+    rows[0]["rejected"] = rows[0]["chosen"]
+    assert preflight(Dataset.from_list(rows), _processor(), max_length=None)["identical_pairs"] == 1
+
+
+def test_preflight_flags_rows_whose_audio_token_would_be_truncated():
+    preflight = _preflight_module().preflight
+    report = preflight(Dataset.from_list(_rows()[:1]), _processor(), max_length=2)
+    assert report["truncated_audio_rows"] == 1
+
+
+def test_cli_exits_nonzero_on_truncated_audio(tmp_path, capsys):
+    Dataset.from_list(_rows()[:1]).save_to_disk(tmp_path / "ds")
+    processor = _processor()
+    processor.save_pretrained(tmp_path / "ckpt")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "projects/dpo/preflight.py"),
+            "--dataset",
+            str(tmp_path / "ds"),
+            "--config",
+            str(REPO_ROOT / "projects/dpo/dpo.yaml"),
+            "--model.ckpt",
+            str(tmp_path / "ckpt"),
+            "--dpo.max_length",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0 and "truncated_audio_rows" in proc.stdout
