@@ -10,11 +10,14 @@ adapter that gives the fused head the two-entry interface it expects while
 running MELT's text embedding, audio merge and decoder steps underneath.
 """
 
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
 import torch
-from datasets import Dataset, DatasetDict, load_dataset
+from datasets import Audio, Dataset, DatasetDict, load_dataset
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from trl import DPOConfig
@@ -114,6 +117,32 @@ class MELTDPOModel(nn.Module):
             return getattr(self._melt, name)
 
 
+def _decode_audio(audio: dict) -> tuple[np.ndarray, int]:
+    """Return ``(samples, sampling_rate)`` from a pre-decoded or embedded-audio dict."""
+    array = audio.get("array")
+    if array is not None:
+        return np.asarray(array), int(audio.get("sampling_rate", 0))
+    data = audio.get("bytes")
+    if data is not None:
+        samples, sampling_rate = sf.read(io.BytesIO(data), dtype="float32")
+        return samples, int(sampling_rate)
+    path = audio.get("path")
+    if path:
+        samples, sampling_rate = sf.read(str(path), dtype="float32")
+        return samples, int(sampling_rate)
+    raise ValueError("audio has neither an array nor embedded bytes/path")
+
+
+def _disable_audio_decoding(dataset: Dataset) -> Dataset:
+    """Keep embedded audio as bytes: datasets 5.x otherwise needs torchcodec to decode."""
+    features = getattr(dataset, "features", None)
+    if features is not None and "audio" in features:
+        feature = features["audio"]
+        if isinstance(feature, Audio) and feature.decode:
+            return dataset.cast_column("audio", Audio(decode=False))
+    return dataset
+
+
 class MELTDPOCollator(DataCollatorForPreference):
     """TRL's preference collator plus featurised audio for each row.
 
@@ -133,16 +162,20 @@ class MELTDPOCollator(DataCollatorForPreference):
         self.processor = processor
 
     def __call__(self, examples: list[dict]) -> dict[str, torch.Tensor]:
+        arrays = []
         for i, example in enumerate(examples):
             audio = example.get("audio")
             if not audio:
                 raise ValueError(f"row {i}: missing audio")
-            sampling_rate = audio.get("sampling_rate")
+            try:
+                array, sampling_rate = _decode_audio(audio)
+            except Exception as exc:
+                raise ValueError(f"row {i}: could not decode audio: {exc}") from exc
             if sampling_rate != 16000:
                 raise ValueError(f"row {i}: sampling_rate must be 16000, got {sampling_rate}")
-            array = audio.get("array")
             if array is None or len(array) == 0:
                 raise ValueError(f"row {i}: missing audio")
+            arrays.append(array)
 
         batch = super().__call__(examples)
         n = len(examples)
@@ -153,7 +186,7 @@ class MELTDPOCollator(DataCollatorForPreference):
                 raise ValueError(f"row {i}: no completion token survives max_length")
 
         audio_inputs, _ = self.processor._process_audio(
-            [[example["audio"]["array"]] for example in examples],
+            [[array] for array in arrays],
             is_batched=True,
             audio_kwargs={"sampling_rate": 16000, "return_attention_mask": True, "return_tensors": "pt"},
         )
@@ -190,10 +223,10 @@ def load_dpo_dataset(path: str | Path, split: str | None) -> Dataset | None:
     if isinstance(loaded, DatasetDict):
         if split not in loaded:
             raise FileNotFoundError(f"Split {split!r} not found in dataset at {path}")
-        return loaded[split]
+        return _disable_audio_decoding(loaded[split])
     if split != "train":
         raise FileNotFoundError(f"Split {split!r} not found in dataset at {path}")
-    return loaded
+    return _disable_audio_decoding(loaded)
 
 
 def _validate_dpo_row(row: dict, index: int, processor: MELTProcessor) -> bool:

@@ -27,7 +27,7 @@ saved with `Dataset.save_to_disk` / loadable with `load_dataset`).
 |---|---|
 | `prompt` | A list of chat messages (`[{"role": "user", "content": ...}]`), one turn, with exactly one `<\|audio\|>` and the instruction, or a plain string with the same placeholder |
 | `chosen`, `rejected` | Plain strings (converted to assistant turns internally for conversational prompts) |
-| `audio` | HF `Audio()` feature, 16 kHz (no resampling is done) |
+| `audio` | HF `Audio()` feature, 16 kHz (no resampling is done); pre-decoded arrays or embedded FLAC bytes are both accepted |
 
 `prepare_dpo_dataset` wraps `<\|audio\|>` in the audio bos/eos tokens unless it
 is already wrapped, and sets `chat_template_kwargs = {"enable_thinking": false}`
@@ -35,6 +35,11 @@ for conversational prompts so the chat template is rendered the way MELT's own
 speech pipeline renders it. It raises on a malformed prompt, a prompt without
 exactly one `<\|audio\|>`, an empty response, or a missing column, naming the
 row.
+
+Embedded `Audio()` datasets are loaded with decoding disabled (datasets 5.x
+otherwise requires `torchcodec`); the collator and preflight decode the FLAC
+bytes with `soundfile` to float32 samples and check the sampling rate is
+16 kHz.
 
 `max_length` counts text tokens only; audio frames are added on top of the
 decoder sequence. Keep it above the longest prompt + response in the dataset,

@@ -7,17 +7,20 @@ the HuggingFace Hub.
 import copy
 import importlib.util
 import inspect
+import io
 import math
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pytest
+import soundfile as sf
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
-from datasets import Dataset
+from datasets import Audio, Dataset, DatasetInfo, Features, Value
 from omegaconf import OmegaConf
 from transformers import (
     LlamaConfig,
@@ -395,6 +398,48 @@ def test_batch_with_missing_audio_placeholder_raises():
     examples[1]["prompt_ids"] = [BOS, AUDIO_BOS, AUDIO_EOS, 5, 6]
     with pytest.raises(ValueError, match="row 1"):
         MELTDPOCollator(_processor(), PAD)(examples)
+
+
+def _flac_audio(seconds: float, seed: int) -> dict:
+    buffer = io.BytesIO()
+    sf.write(buffer, _audio(seconds, seed)["array"], 16000, format="FLAC")
+    return {"bytes": buffer.getvalue(), "path": None}
+
+
+def test_collator_decodes_embedded_audio_bytes():
+    examples = _examples()
+    for example, (seconds, seed) in zip(examples, [(1.0, 0), (0.5, 1)]):
+        example["audio"] = _flac_audio(seconds, seed)
+    batch = MELTDPOCollator(_processor(), PAD)(examples)
+    assert batch["input_features"].shape[0] == 4
+    assert batch["features_attention_mask"].shape[0] == 4
+
+
+def test_load_keeps_embedded_audio_undecoded(tmp_path):
+    audio = _flac_audio(0.25, 0)
+    audio_type = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    table = pa.table(
+        {
+            "prompt": pa.array(["<|audio|> a"], type=pa.string()),
+            "chosen": pa.array(["x"], type=pa.string()),
+            "rejected": pa.array(["y"], type=pa.string()),
+            "audio": pa.array([audio], type=audio_type),
+        }
+    )
+    info = DatasetInfo(
+        features=Features(
+            {
+                "prompt": Value("string"),
+                "chosen": Value("string"),
+                "rejected": Value("string"),
+                "audio": Audio(sampling_rate=16000),
+            }
+        )
+    )
+    Dataset(table, info=info).save_to_disk(tmp_path / "ds")
+    loaded = load_dpo_dataset(tmp_path / "ds", "train")
+    assert loaded.features["audio"].decode is False
+    assert loaded[0]["audio"]["bytes"] == audio["bytes"]
 
 
 def _rows():

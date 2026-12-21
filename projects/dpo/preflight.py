@@ -14,12 +14,13 @@ import argparse
 import sys
 from pathlib import Path
 
+from trl.data_utils import _tokenize, common_prefix_length
+
 from melt.modeling import MELTProcessor
 from melt.training.config import expand_env_vars
-from melt.training.dpo import DPOSection, load_dpo_dataset, prepare_dpo_dataset
+from melt.training.dpo import DPOSection, _decode_audio, load_dpo_dataset, prepare_dpo_dataset
 from melt.training.setup import prepare_processor
 from melt.training.train_self_distill import load_layered_config
-from trl.data_utils import _tokenize, common_prefix_length
 
 
 def _prompt_and_responses(processor: MELTProcessor, row: dict) -> tuple[list[int], list[int], list[int]]:
@@ -76,8 +77,8 @@ def preflight(dataset, processor: MELTProcessor, max_length: int | None) -> dict
         )
         if max_length is not None and len(prompt_ids) >= max_length:
             truncated_audio_rows += 1
-        audio = row["audio"]
-        seconds = len(audio["array"]) / audio["sampling_rate"]
+        samples, sampling_rate = _decode_audio(row["audio"])
+        seconds = len(samples) / sampling_rate
         min_audio_seconds = min(min_audio_seconds, seconds)
         max_audio_seconds = max(max_audio_seconds, seconds)
 
