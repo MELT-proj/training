@@ -75,10 +75,10 @@ accelerate launch --config_file config/accelerate/ddp.yaml \
 ```
 
 `projects/dpo/dpo.yaml` carries smoke-test values; a real run raises
-`trainer.max_steps`, sets `dpo.dataset.eval_split` and `trainer.eval_steps`,
-and lowers `trainer.per_device_train_batch_size` if memory runs out (each row
-is scored twice, once per response). `base_config:` can layer it on another
-overlay.
+`trainer.max_steps`, sets `dpo.dataset.eval_split` together with
+`trainer.eval_strategy: steps` and `trainer.eval_steps`, and lowers
+`trainer.per_device_train_batch_size` if memory runs out (each row is scored
+twice, once per response). `base_config:` can layer it on another overlay.
 
 ## What is logged
 
@@ -106,6 +106,10 @@ steps.
   with the per-component learning rates.
 - With a MoE adapter, the training loss includes the router balancing term but
   the evaluation loss does not.
+- On the first 500 rows of `truecase-dpo-v1`, the preflight reports
+  `trimmed_prompt_rows: 16` (3.2%): TRL tokenises those prompts differently
+  alone than followed by a response, so the end of the prompt is cut from the
+  training context there.
 
 ## Preflight on the real dataset
 

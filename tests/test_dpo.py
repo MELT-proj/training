@@ -751,6 +751,7 @@ def test_shipped_config_parses_and_is_accepted(monkeypatch):
     section = DPOSection.from_config(cfg.get("dpo"))
     args = build_dpo_config(cfg, section)
     assert args.remove_unused_columns is False and section.path == "/d"
+    assert section.eval_split is not None or str(args.eval_strategy) == "IntervalStrategy.NO"
 
 
 def _preflight_module():
