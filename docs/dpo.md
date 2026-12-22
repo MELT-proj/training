@@ -90,6 +90,12 @@ the healthy signature. Both `logps/chosen` and `logps/rejected` falling far
 below zero is the known DPO degeneration; watch them from the first hundred
 steps.
 
+MELT-specific metrics ride on the training rows too: `gpu_peak_gb`, and for
+a MoE adapter `train_router/aux_loss` and `train_router/entropy` (the same
+signals standard MELT training logs). The resolved config is also written to
+`resolved_config.json` in the output directory and uploaded as the
+`config-<run-id>` W&B artifact.
+
 ## Known limits
 
 - No in-training WER: held-out preference metrics replace it. Measure WER

@@ -8,6 +8,7 @@ import copy
 import importlib.util
 import inspect
 import io
+import json
 import math
 import subprocess
 import sys
@@ -678,6 +679,99 @@ def test_moe_adapter_adds_its_balancing_term(tmp_path):
     assert torch.allclose(loss, trl_only + 0.1 * aux, atol=1e-6)
 
 
+def test_moe_router_stats_accumulate_reduce_and_log(tmp_path, monkeypatch):
+    trainer = _trainer(tmp_path, adapter_type="moe")
+    adapter = trainer._get_moe_adapter()
+    assert adapter is trainer.model.melt.audio_stack.adapter.adapter
+
+    inputs = dict(trainer.data_collator([trainer.train_dataset[0]]))
+    trainer.current_gradient_accumulation_steps = 1
+    trainer.training_step(trainer.model, inputs)
+    aux, entropy = adapter.aux_loss.detach().clone(), adapter.router_entropy.detach().clone()
+    assert aux is not None and entropy is not None
+    assert trainer._router_stats_count.item() == 1
+    assert torch.allclose(trainer._router_stats_sum[0], aux)
+    assert torch.allclose(trainer._router_stats_sum[1], entropy)
+
+    # Simulate two identical ranks: all_reduce doubles both sum and count, so
+    # the mean is unchanged, and the accumulators must be zeroed afterwards.
+    ops = []
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+
+    def fake_all_reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=None, async_op=False):
+        ops.append(op)
+        tensor.mul_(2)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    logs = {"loss": 1.0}
+    trainer.log(logs)
+    assert ops == [torch.distributed.ReduceOp.SUM, torch.distributed.ReduceOp.SUM]
+    assert logs["train_router/aux_loss"] == pytest.approx(aux.item(), rel=1e-5)
+    assert logs["train_router/entropy"] == pytest.approx(entropy.item(), rel=1e-5)
+    assert trainer._router_stats_sum.tolist() == [0.0, 0.0]
+    assert trainer._router_stats_count.item() == 0
+    eval_logs = {"eval_loss": 0.5}
+    trainer.log(eval_logs)
+    assert not any(k.startswith("train_router/") for k in eval_logs)
+
+
+def test_training_rows_include_router_stats_and_trl_metrics(tmp_path):
+    trainer = _trainer(tmp_path, adapter_type="moe", logging_steps=1)
+    trainer.train()
+    rows = [row for row in trainer.state.log_history if "loss" in row]
+    assert rows
+    for row in rows:
+        assert "train_router/aux_loss" in row and "train_router/entropy" in row
+        assert "rewards/accuracies" in row
+
+
+def test_mlp_adapter_logs_no_router_stats(tmp_path):
+    trainer = _trainer(tmp_path)
+    assert getattr(trainer._get_moe_adapter(), "router_entropy", None) is None
+    trainer.current_gradient_accumulation_steps = 1
+    trainer.training_step(trainer.model, dict(trainer.data_collator([trainer.train_dataset[0]])))
+    assert trainer._router_stats_sum is None and trainer._router_stats_count is None
+    logs = {"loss": 1.0}
+    trainer.log(logs)
+    assert not any(k.startswith("train_router/") for k in logs)
+
+
+def test_moe_step_without_valid_frames_logs_no_router_stats(tmp_path):
+    trainer = _trainer(tmp_path, adapter_type="moe")
+    adapter = trainer._get_moe_adapter()
+    with torch.no_grad():
+        adapter(
+            torch.zeros(1, 4, adapter.router.in_features // adapter.stack_factor),
+            attention_mask=torch.zeros(1, 4, dtype=torch.long),
+        )
+    assert adapter.aux_loss is None and adapter.router_entropy is None
+    trainer._accumulate_router_stats()
+    assert trainer._router_stats_sum is None and trainer._router_stats_count is None
+    logs = {"loss": 1.0}
+    trainer.log(logs)
+    assert not any(k.startswith("train_router/") for k in logs)
+
+
+def test_gpu_peak_gb_is_logged_on_training_rows_and_peak_reset(tmp_path, monkeypatch):
+    trainer = _trainer(tmp_path)
+    resets = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 2 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: resets.append(True))
+
+    logs = {"loss": 1.0}
+    trainer.log(logs)
+    assert logs["gpu_peak_gb"] == pytest.approx(2.0)
+    assert len(resets) == 1
+
+    eval_logs = {"eval_loss": 0.5}
+    trainer.log(eval_logs)
+    assert "gpu_peak_gb" not in eval_logs
+    assert len(resets) == 1
+
+
 def test_mlp_adapter_adds_nothing(tmp_path):
     trainer = _trainer(tmp_path)
     inputs = trainer.data_collator([trainer.train_dataset[0]])
@@ -754,6 +848,103 @@ def test_shipped_config_parses_and_is_accepted(monkeypatch):
     assert section.eval_split is not None or str(args.eval_strategy) == "IntervalStrategy.NO"
     assert args.num_train_epochs is not None and args.max_steps is not None
     assert args.lr_scheduler_kwargs == {"min_lr_rate": 0.1}
+
+
+def _main_harness(monkeypatch, tmp_path, *, report_to="wandb", distributed=False):
+    """Mock the external edges of train_dpo.main (wandb, model, dist)."""
+    from types import SimpleNamespace
+
+    from melt.training import train_dpo
+
+    events = []
+    artifacts = []
+    init_calls = []
+    config_updates = []
+
+    class FakeArtifact:
+        def __init__(self, name, type=None, description=None):
+            self.name, self.type, self.description = name, type, description
+            self.files = []
+
+        def add_file(self, path):
+            self.files.append(path)
+
+    def fake_init(**kwargs):
+        init_calls.append(kwargs)
+        return SimpleNamespace(id="run123")
+
+    monkeypatch.setattr(train_dpo.wandb, "init", fake_init)
+    monkeypatch.setattr(train_dpo.wandb, "run", SimpleNamespace(id="run123"), raising=False)
+    monkeypatch.setattr(
+        train_dpo.wandb,
+        "config",
+        SimpleNamespace(update=lambda kw, **kwargs: config_updates.append(kw)),
+        raising=False,
+    )
+    monkeypatch.setattr(train_dpo.wandb, "Artifact", FakeArtifact)
+    monkeypatch.setattr(train_dpo.wandb, "log_artifact", lambda artifact: (artifacts.append(artifact), events.append("log_artifact")))
+
+    monkeypatch.setattr(torch.distributed, "init_process_group", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+    if distributed:
+        monkeypatch.setattr(train_dpo.ddp, "is_distributed", lambda: True)
+        monkeypatch.setattr(train_dpo.ddp, "get_world_size", lambda: 2)
+
+    def fake_build_trainer(cfg, args, section):
+        events.append("build_trainer")
+        return SimpleNamespace(
+            train=lambda resume_from_checkpoint=None: SimpleNamespace(training_loss=0.0),
+            save_model=lambda out: None,
+        )
+
+    monkeypatch.setattr(train_dpo, "build_trainer", fake_build_trainer)
+    monkeypatch.setattr(train_dpo, "_resolve_checkpoint", lambda cfg, args: None)
+
+    output_dir = tmp_path / "out"
+    cfg = OmegaConf.create(
+        {
+            "run": {"exp_name": "dpo-test", "step_profile": {}},
+            "model": {"ckpt": "/ckpt"},
+            "trainer": {"output_dir": str(output_dir), "report_to": report_to},
+            "dpo": {"dataset": {"path": "/d"}},
+        }
+    )
+    return cfg, output_dir / "resolved_config.json", events, artifacts, init_calls, config_updates
+
+
+def test_main_uploads_resolved_config_artifact(monkeypatch, tmp_path):
+    from melt.training import train_dpo
+
+    cfg, config_path, events, artifacts, init_calls, config_updates = _main_harness(
+        monkeypatch, tmp_path, distributed=True
+    )
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    train_dpo.main(cfg)
+
+    assert events[:3] == ["build_trainer", "barrier", "log_artifact"]
+    assert config_path.is_file()
+    written = json.loads(config_path.read_text())
+    assert written == init_calls[0]["config"]
+    assert written["world_size"] == 2 and written["is_distributed"] is True
+    assert config_updates == [{"slurm_job_id": "12345"}]
+    assert len(artifacts) == 1
+    artifact = artifacts[0]
+    assert artifact.name == "config-run123" and artifact.type == "config"
+    assert artifact.description == "Resolved training configuration after env var expansion and CLI overrides"
+    assert artifact.files == [str(config_path)]
+
+
+def test_main_skips_wandb_and_config_when_report_to_excludes_it(monkeypatch, tmp_path):
+    from melt.training import train_dpo
+
+    cfg, config_path, events, artifacts, init_calls, _ = _main_harness(
+        monkeypatch, tmp_path, report_to=["none"], distributed=True
+    )
+    train_dpo.main(cfg)
+
+    assert events == ["build_trainer", "barrier"]
+    assert not config_path.exists()
+    assert artifacts == [] and init_calls == []
 
 
 def _preflight_module():

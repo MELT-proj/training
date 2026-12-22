@@ -446,6 +446,10 @@ class MELTDPOTrainer(DPOTrainer):
             )
         self.config = config
         self.processor = processor
+        # MoE router statistics accumulated between log() calls, lazily
+        # allocated on the first step with a value (see MELTTrainer).
+        self._router_stats_sum: torch.Tensor | None = None
+        self._router_stats_count: torch.Tensor | None = None
         super().__init__(model=model, ref_model=ref_model, args=args, **kwargs)
 
     def create_optimizer(self, model=None):
@@ -466,6 +470,38 @@ class MELTDPOTrainer(DPOTrainer):
         if return_outputs:
             return loss, None
         return loss
+
+    def training_step(self, *args, **kwargs):
+        loss = super().training_step(*args, **kwargs)
+        self._accumulate_router_stats()
+        return loss
+
+    def _get_moe_adapter(self):
+        return MELTTrainer._get_moe_adapter(self)
+
+    def _accumulate_router_stats(self) -> None:
+        MELTTrainer._accumulate_router_stats(self)
+
+    def _reduced_router_stats(self, prefix: str = "train_router") -> dict[str, float]:
+        return MELTTrainer._reduced_router_stats(self, prefix)
+
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        """Add MELT's GPU peak memory and MoE router metrics to training log rows.
+
+        TRL's ``DPOTrainer.log`` builds its own metrics dict and calls
+        ``Trainer.log`` directly, bypassing ``MELTTrainer.log``. Merging these
+        into *logs* before ``super().log`` puts them on the same training row as
+        the TRL metrics for callbacks (W&B, etc.); eval rows are untouched.
+        """
+        if "loss" in logs and torch.cuda.is_available():
+            logs["gpu_peak_gb"] = torch.cuda.max_memory_allocated() / 1024**3
+            torch.cuda.reset_peak_memory_stats()
+
+        router_stats = self._reduced_router_stats()
+        if router_stats and "loss" in logs:
+            logs.update(router_stats)
+
+        super().log(logs, start_time)
 
     def save_model(self, output_dir: str | None = None, _internal_call: bool = False):
         if output_dir is None:

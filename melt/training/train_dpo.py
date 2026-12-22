@@ -13,6 +13,7 @@ Usage:
 """
 
 import copy
+import json
 import os
 import sys
 
@@ -157,6 +158,26 @@ def main(cfg: DictConfig) -> None:
             name=cfg.run.get("exp_name", None),
         )
         wandb.config.update({"slurm_job_id": os.environ.get("SLURM_JOB_ID", "NOSLURM")}, allow_val_change=True)
+
+    # Upload the fully-resolved config (after env-var expansion and CLI
+    # overrides) as a wandb artifact for reproducibility, mirroring train.py.
+    # build_trainer runs prepare_model's output_dir check on every rank; the
+    # barrier waits for all of them before the master writes into output_dir.
+    if is_distributed:
+        torch.distributed.barrier()
+    if "wandb" in cfg.trainer.report_to and is_global_master:
+        output_dir = cfg.trainer.output_dir
+        os.makedirs(output_dir, exist_ok=True)
+        config_path = os.path.join(output_dir, "resolved_config.json")
+        with open(config_path, "w") as f:
+            json.dump(dict_cfg, f, indent=2, default=str)
+        config_artifact = wandb.Artifact(
+            name=f"config-{wandb.run.id}",
+            type="config",
+            description="Resolved training configuration after env var expansion and CLI overrides",
+        )
+        config_artifact.add_file(config_path)
+        wandb.log_artifact(config_artifact)
 
     checkpoint = _resolve_checkpoint(cfg, args)
     train_result = trainer.train(resume_from_checkpoint=checkpoint)
