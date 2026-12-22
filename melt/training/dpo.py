@@ -386,6 +386,9 @@ def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
         for key, value in raw_trainer.items()
         if key in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS
     }
+    for key, value in trainer_args.items():
+        if key in _DPO_FIELDS and key not in _DROP_TRAINER_KEYS and key not in values:
+            values[key] = value
     overlap = sorted(set(values) & set(section.config))
     if overlap:
         raise ValueError(f"Key(s) {overlap} are set in both trainer: and dpo:; set each key in one place")
