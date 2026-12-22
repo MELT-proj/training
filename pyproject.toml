@@ -11,13 +11,13 @@ license = {text = "MIT"}
 authors = [
     {name = "Giuseppe Attanasio", email = "gattanasio.work@gmail.com"}
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "torch>=2.9,<2.10",
     "transformers>=5.16,<6",
     "wandb>=0.29",
     "mlflow>=3.0",
-    "datasets>=4.0",
+    "datasets>=4.7",
     "omegaconf>=2.3",
     "librosa>=0.11",
     "soundfile>=0.13",
@@ -46,14 +46,22 @@ dev = [
     "pytest",
     "black",
     "isort",
-    # tests/test_self_distill.py exercises the distill objective.
-    "trl==0.29.1",
+    # tests/test_self_distill.py exercises the distill objective and
+    # tests/test_dpo.py exercises the DPO path. TRL 1.x needs datasets>=4.7,
+    # which the image now carries; the old 0.29 pin existed only because the
+    # previous image had datasets 4.5.
+    "trl>=1.20,<2",
 ]
 distill = [
-    # melt.training.train_self_distill scores with TRL's GKD divergence. Pinned
-    # to the 0.29 line because every TRL 1.x requires datasets>=4.7, newer than
-    # the training image's; 0.29.1 needs nothing the image does not already have.
-    "trl==0.29.1",
+    # melt.training.train_self_distill scores with TRL's GKD divergence. TRL 1.x
+    # needs datasets>=4.7, which the image now carries; the old 0.29 pin existed
+    # only because the previous image had 4.5.
+    "trl>=1.20,<2",
+]
+dpo = [
+    # melt.training.train_dpo uses TRL's DPOTrainer. TRL 1.x needs
+    # datasets>=4.7, which the image now carries.
+    "trl>=1.20,<2",
 ]
 flash-attn = [
     "flash-attn",

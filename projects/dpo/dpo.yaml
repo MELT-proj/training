@@ -1,0 +1,56 @@
+# DPO smoke test for a MELT checkpoint.
+#
+# Smoke-test values: a real run raises trainer.max_steps, sets
+# dpo.dataset.eval_split (and trainer.eval_steps), and lowers
+# trainer.per_device_train_batch_size if memory runs out (every row is
+# evaluated twice, once per response).
+#
+# An optional `base_config` can supply model.*, run.* and optimization.* from
+# another overlay, e.g. `base_config: ../ablation-campaign/ABL-MA-700-asr.yaml`.
+run:
+  exp_name: DPO-smoke
+  dry_run: false
+
+model:
+  ckpt: null  # required: the launcher or CLI must set it
+  encoder:
+    freeze: true
+  decoder:
+    freeze: true
+  adapter:
+    freeze: false
+
+dpo:
+  dataset:
+    path: /workspace/dpo_dataset
+    train_split: train
+    eval_split: null
+  # Every other key is a DPOConfig field, passed through by name.
+  beta: 0.1
+  loss_type: sigmoid
+  max_length: 512
+  dataset_num_proc: 8
+
+trainer:
+  output_dir: ${oc.env:OUTPUT_DIR}/DPO-smoke
+  learning_rate: 1.0e-5
+  max_steps: 20
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 2
+  eval_strategy: "no"  # set to steps together with dpo.dataset.eval_split for a real run
+  eval_steps: 100
+  save_strategy: steps
+  save_steps: 10
+  save_total_limit: 2
+  logging_steps: 1
+  report_to: wandb
+  bf16: true
+  remove_unused_columns: false
+  lr_scheduler_type: cosine
+  warmup_steps: 2
+
+optimization:
+  adapter_lr: 1.0e-4
+  adam_beta1: 0.9
+  adam_beta2: 0.95
