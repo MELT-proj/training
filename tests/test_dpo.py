@@ -752,6 +752,7 @@ def test_shipped_config_parses_and_is_accepted(monkeypatch):
     args = build_dpo_config(cfg, section)
     assert args.remove_unused_columns is False and section.path == "/d"
     assert section.eval_split is not None or str(args.eval_strategy) == "IntervalStrategy.NO"
+    assert args.num_train_epochs is not None and args.max_steps is not None
 
 
 def _preflight_module():

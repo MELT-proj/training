@@ -391,6 +391,12 @@ def build_dpo_config(cfg: DictConfig, section: DPOSection) -> DPOConfig:
         raise ValueError(f"Key(s) {overlap} are set in both trainer: and dpo:; set each key in one place")
     merged = {**values, **section.config}
 
+    # melt.training.config's layered defaults set these to null for the Lhotse
+    # trainer; DPOConfig needs its numeric defaults (3.0 epochs / max_steps -1).
+    for key in ("num_train_epochs", "max_steps"):
+        if key in merged and merged[key] is None:
+            merged.pop(key)
+
     if merged.get("truncation_mode", "keep_start") != "keep_start":
         raise ValueError(
             "truncation_mode must be 'keep_start': 'keep_end' truncates from the start, which can drop the "
