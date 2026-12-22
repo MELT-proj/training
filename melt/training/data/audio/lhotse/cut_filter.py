@@ -7,7 +7,9 @@ that applies to its leaf. The value comes from one of two places:
 
 - ``field``: a dotted path into the cut's manifest entry (``custom.st_qe``,
   ``supervisions.0.custom.score``, ``duration``). Read from the cut itself, so
-  the cut is deserialised before it can be judged.
+  the cut is deserialised before it can be judged. ``target_text`` stands for
+  the leaf's own training target: its ``text_field`` tag, else
+  ``supervisions.0.text``.
 - ``array``: a compact sidecar next to (not inside) the Shar manifests,
   ``<scores_root>/<shar_path relative to datasets_root>/<array>.u16.npy``, one
   uint16 per cut in Shar order (value = round(10000 * score), 65535 = no
@@ -22,13 +24,15 @@ after ``from_shar`` and before ``.repeat()``/mux: the leaf keeps its mux weight
 and survivors are simply drawn more often.
 
 A condition is ``min``/``max`` (inclusive), ``in`` (a list of allowed values,
-``field`` rules only), or, for ``array`` rules, ``pct_min``/``pct_max``:
-percentiles of that source's own values, which keeps the same share of every
-source instead of the same absolute band. A condition can change at optimizer
-steps (``phases``); the step is a shared counter the trainer callback writes and
-the dataloader workers read. The switch gates admission into the sampler; cuts
-already in its bucket buffer leave over a few hundred steps (a transition
-period, not a cut-over).
+``field`` rules only), ``cased: true`` (``field`` rules only: keeps a text with
+both upper- and lowercase letters, or with no letter that has a case, so
+all-lowercase and ALL-CAPS texts are dropped), or, for ``array`` rules,
+``pct_min``/``pct_max``: percentiles of that source's own values, which keeps
+the same share of every source instead of the same absolute band. A condition
+can change at optimizer steps (``phases``); the step is a shared counter the
+trainer callback writes and the dataloader workers read. The switch gates
+admission into the sampler; cuts already in its bucket buffer leave over a few
+hundred steps (a transition period, not a cut-over).
 """
 
 from __future__ import annotations
@@ -88,7 +92,7 @@ def _plain(cfg: Any) -> Any:
     return cfg
 
 
-_COND_KEYS = ("min", "max", "pct_min", "pct_max", "in")
+_COND_KEYS = ("min", "max", "pct_min", "pct_max", "in", "cased")
 
 
 def _phases_of(level: dict, where: str) -> list[dict] | None:
@@ -142,10 +146,15 @@ def resolve_leaf_rules(rules: dict, overrides: list[Any], tags: dict) -> dict[st
     specs: dict[str, dict | None] = {}
     for name, rule in rules.items():
         if rule_matches(rule.get("match"), tags):
+            field = rule.get("field")
+            if field == "target_text":
+                # Where this leaf's training target lives, as get_text_from_cut reads it.
+                text_field = tags.get("text_field")
+                field = text_field if text_field and text_field != "text" else "supervisions.0.text"
             specs[name] = {
                 "name": name,
                 "array": rule.get("array"),
-                "field": rule.get("field"),
+                "field": field,
                 "missing": rule.get("missing", "drop"),
                 "phases": _phases_of(rule, f"cut_filter.rules.{name}"),
             }
@@ -184,7 +193,7 @@ def resolve_leaf_rules(rules: dict, overrides: list[Any], tags: dict) -> dict[st
         if not active[name]:
             continue
         if spec["phases"] is None:
-            raise ValueError(f"cut_filter rule {name!r} defines no condition: set min/max, pct_min/pct_max, in, or phases")
+            raise ValueError(f"cut_filter rule {name!r} defines no condition: set min/max, pct_min/pct_max, in, cased, or phases")
         out[name] = spec
     return out
 
@@ -211,8 +220,9 @@ def compile_phases(phases: list[dict], scores: np.ndarray) -> list[tuple[int, in
     hist = None
     out = []
     for p in phases:
-        if "in" in p:
-            raise ValueError("`in` applies to `field` rules; an array rule takes min/max or pct_min/pct_max")
+        for key in ("in", "cased"):
+            if key in p:
+                raise ValueError(f"`{key}` applies to `field` rules; an array rule takes min/max or pct_min/pct_max")
         if "pct_min" in p or "pct_max" in p:
             if "min" in p or "max" in p:
                 raise ValueError("a phase uses min/max or pct_min/pct_max, not both")
@@ -227,10 +237,16 @@ def compile_phases(phases: list[dict], scores: np.ndarray) -> list[tuple[int, in
     return out
 
 
-def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, float | None, frozenset | None]]:
-    """Field rule: ``[(from_step, lo, hi, allowed)]``; None means unbounded / any value."""
+def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, float | None, frozenset | None, bool]]:
+    """Field rule: ``[(from_step, lo, hi, allowed, cased)]``; None means unbounded / any value."""
     out = []
     for p in phases:
+        cased = "cased" in p
+        if cased:
+            if p["cased"] is not True:
+                raise ValueError(f"`cased` must be true, got {p['cased']!r}")
+            if any(k in p for k in _COND_KEYS if k != "cased"):
+                raise ValueError("`cased` cannot be combined with min/max, in or pct_min/pct_max")
         if "pct_min" in p or "pct_max" in p:
             raise ValueError(
                 "pct_min/pct_max need the source's whole distribution, which a `field` rule only "
@@ -241,12 +257,20 @@ def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, fl
         allowed = frozenset(p["in"]) if p.get("in") is not None else None
         if allowed is not None and (lo is not None or hi is not None):
             raise ValueError("a phase uses min/max or in, not both")
-        out.append((int(p["from_step"]), lo, hi, allowed))
+        out.append((int(p["from_step"]), lo, hi, allowed, cased))
     return out
 
 
 def _is_missing(value: Any) -> bool:
     return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _is_cased(text: str) -> bool:
+    """Both upper- and lowercase letters, or no letter that has a case (digits, uncased scripts)."""
+    # title(), not upper(): Georgian has capitals (Mtavruli) that running text does not use, so its
+    # letters, "lowercase" to Unicode, count as having no case.
+    letters = [c for c in text if c.title() != c.lower()]
+    return not letters or (any(map(str.isupper, letters)) and any(map(str.islower, letters)))
 
 
 class _Phased:
@@ -301,14 +325,23 @@ class FieldRule(_Phased):
 
     @staticmethod
     def describe(phase: tuple) -> str:
-        _, lo, hi, allowed = phase
+        _, lo, hi, allowed, cased = phase
+        if cased:
+            return "cased text (upper and lower case, or no letter with case)"
         return f"in {sorted(allowed, key=str)}" if allowed is not None else f"[{lo}, {hi}]"
 
     def keep(self, cut, step: int) -> bool:
         value = _get_nested_value(cut, self.field)
         if _is_missing(value):
             return self.missing == "keep"
-        _, lo, hi, allowed = self.current(step)
+        _, lo, hi, allowed, cased = self.current(step)
+        if cased:
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"cut_filter {self.name}: cut {cut.id} has non-string {self.field}={value!r} "
+                    "under a cased condition"
+                )
+            return _is_cased(value)
         if allowed is not None:
             return value in allowed
         try:

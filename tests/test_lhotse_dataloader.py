@@ -1592,11 +1592,12 @@ class TestStepsPerEpochEstimate:
 
 
 def _write_indexed_shar(
-    d: Path, prefix: str, n: int = 40, same_id: bool = False, custom=None
+    d: Path, prefix: str, n: int = 40, same_id: bool = False, custom=None, text=None
 ) -> str:
     """An indexed Shar source of ``n`` cuts (ids ``<prefix>0000``..., or all ``<prefix>``).
 
-    ``custom(i)``, if given, is the i-th cut's ``custom`` dict (written to the manifest).
+    ``custom(i)``, if given, is the i-th cut's ``custom`` dict (written to the manifest), and
+    ``text(i)`` its supervision text.
     """
     import gzip
     import shutil
@@ -1610,6 +1611,8 @@ def _write_indexed_shar(
         c = _shar_writable(c.with_id(prefix if same_id else f"{prefix}{i:04d}"))
         if custom is not None:
             c.custom = custom(i)
+        if text is not None:
+            c.supervisions[0].text = text(i)
         return c
 
     cuts = CutSet.from_cuts(
@@ -1881,6 +1884,89 @@ class TestCutFilter:
             self._ids(self._cfg(tmp_path, e, rules={"r": {"field": "custom.x", "min": 0}}))
         with pytest.raises(ValueError, match="non-empty"):
             self._ids(self._cfg(tmp_path, e, rules={}))
+
+    def test_target_text_is_the_leafs_own_target_field(self):
+        from melt.training.data.audio.lhotse import cut_filter as f
+
+        rules = f.validate_config({"rules": {"cased_target": {"field": "target_text", "cased": True}}})
+        for tags, field in [
+            ({"task": "asr", "text_field": "custom.pnc_text"}, "custom.pnc_text"),
+            ({"task": "st"}, "supervisions.0.text"),
+            ({"task": "asr", "text_field": "text"}, "supervisions.0.text"),
+        ]:
+            assert f.resolve_leaf_rules(rules, [], tags)["cased_target"]["field"] == field
+
+    @pytest.mark.parametrize(
+        "text, kept",
+        [
+            ("Hello World from Berlin.", True),
+            ("hello world from berlin.", False),
+            ("HELLO WORLD FROM BERLIN.", False),
+            ("Καλημέρα, Αθήνα.", True),
+            ("добрый день", False),
+            ("1984, 42.", True),  # digits only
+            ("مرحبا بالعالم", True),  # a script without case
+            ("ქართული ენა", True),  # Georgian: "lowercase" to Unicode, but written without case
+            (None, True),  # missing: keep
+        ],
+    )
+    def test_cased_condition(self, text, kept):
+        from melt.training.data.audio.lhotse import cut_filter as f
+
+        phases = f.compile_field_phases([{"from_step": 0, "cased": True}])
+        rule = f.FieldRule("cased_target", "custom.pnc_text", phases, "keep")
+        assert rule.keep(_StubCut(custom={"pnc_text": text}), 0) is kept
+
+    def test_cased_target_end_to_end(self, tmp_path):
+        """Each leaf is judged on the text it trains on: its text_field, else the supervision."""
+        pnc = ["Hello World from Berlin.", "hello world from berlin.", "HELLO WORLD", "1984, 42.", None]
+        p = _write_indexed_shar(tmp_path / "ds" / "p", "p", custom=lambda i: {"pnc_text": pnc[i % 5]})
+        s = _write_indexed_shar(tmp_path / "ds" / "s", "s", text=lambda i: ["Guten Tag.", "guten tag"][i % 2])
+        rules = {"cased_target": {"field": "target_text", "cased": True, "missing": "keep"}}
+        tags = {"task": "asr", "lang": "en", "text_field": "custom.pnc_text"}
+        entries = [self._entry(p, "asr", 1.0, tags=tags), self._entry(s, "asr", 1.0)]
+        ids = self._ids(self._cfg(tmp_path, entries, rules=rules))
+        assert sorted(i for i in ids if i[0] == "p") == [f"p{k:04d}" for k in range(40) if k % 5 in (0, 3, 4)]
+        assert sorted(i for i in ids if i[0] == "s") == [f"s{k:04d}" for k in range(0, 40, 2)]
+
+    def test_cased_in_leaf_overrides_and_phases(self, tmp_path):
+        from melt.training.data.audio.lhotse import cut_filter as f
+
+        texts = ["Mixed Case", "lower case", "UPPER CASE", "7"]
+        s = _write_indexed_shar(tmp_path / "ds" / "s", "s", custom=lambda i: {"t": texts[i % 4]})
+        cased = [f"s{k:04d}" for k in range(40) if k % 4 in (0, 3)]
+        lower = [f"s{k:04d}" for k in range(1, 40, 4)]
+        rules = {"r": {"field": "custom.t", "in": ["lower case"]}}
+        leaf = self._entry(s, "st", cut_filter={"r": {"cased": True}})
+        assert self._ids(self._cfg(tmp_path, [leaf], rules=rules)) == cased  # replaces the `in` list
+
+        phases = [{"cased": True}, {"from_step": 50, "in": ["lower case"]}]
+        cfg = self._cfg(tmp_path, [self._entry(s, "st")], rules={"r": {"field": "custom.t", "phases": phases}})
+        try:
+            f.set_step(0)
+            assert self._ids(cfg) == cased
+            f.set_step(50)
+            assert self._ids(cfg) == lower
+        finally:
+            f.set_step(0)
+
+    def test_cased_config_errors(self, tmp_path):
+        a = _write_indexed_shar(tmp_path / "ds" / "a", "a", custom=lambda i: {"n": i})
+        self._scores(tmp_path, "a", list(range(40)))
+
+        def load(**rule):
+            return self._ids(self._cfg(tmp_path, [self._entry(a, "asr")], rules={"r": rule}))
+
+        for value in (False, None, "yes"):
+            with pytest.raises(ValueError, match="must be true"):
+                load(field="custom.n", cased=value)
+        for other in ({"min": 0}, {"max": 1}, {"in": [1]}, {"pct_min": 1}, {"pct_max": 50}):
+            with pytest.raises(ValueError, match="cannot be combined"):
+                load(field="custom.n", cased=True, **other)
+        with pytest.raises(ValueError, match="`cased` applies to `field` rules"):
+            load(array="wer", cased=True)
+        with pytest.raises(ValueError, match="a0000 has non-string"):
+            load(field="custom.n", cased=True)
 
 class TestCutFilterWorkers:
     def test_step_reaches_forked_workers(self, tmp_path):
