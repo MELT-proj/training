@@ -2018,3 +2018,16 @@ class TestCutFilterWorkers:
             from melt.training.trainer import _shutdown_dataloader_workers
 
             _shutdown_dataloader_workers(dl)
+
+
+def test_indexed_shar_files_open_with_a_small_buffer(tmp_path):
+    """The buffer must not follow the file system's block size: each cut would then fetch 1 MiB on NFS."""
+    import lhotse.indexing as indexing
+
+    import melt.training.data.audio.lhotse.dataloader  # noqa: F401 - applies the patch
+
+    for name in ("recording.000000.tar", "cuts.000000.jsonl"):
+        (tmp_path / name).write_bytes(b"x" * 10)
+        with indexing._open_for_indexed_read(tmp_path / name) as f:
+            assert 256 * 1024 <= f.__sizeof__() < 300 * 1024  # a BufferedReader counts its buffer here
+            assert f.read() == b"x" * 10
