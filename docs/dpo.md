@@ -26,15 +26,23 @@ saved with `Dataset.save_to_disk` / loadable with `load_dataset`).
 | Column | Content |
 |---|---|
 | `prompt` | A list of chat messages (`[{"role": "user", "content": ...}]`), one turn, with exactly one `<\|audio\|>` and the instruction, or a plain string with the same placeholder |
-| `chosen`, `rejected` | Plain strings (converted to assistant turns internally for conversational prompts) |
+| `chosen`, `rejected` | Plain strings, the text of the assistant turn (surrounding whitespace is stripped) |
 | `audio` | HF `Audio()` feature, 16 kHz (no resampling is done); pre-decoded arrays or embedded FLAC bytes are both accepted |
 
-`prepare_dpo_dataset` wraps `<\|audio\|>` in the audio bos/eos tokens unless it
-is already wrapped, and sets `chat_template_kwargs = {"enable_thinking": false}`
-for conversational prompts so the chat template is rendered the way MELT's own
-speech pipeline renders it. It raises on a malformed prompt, a prompt without
-exactly one `<\|audio\|>`, an empty response, or a missing column, naming the
-row.
+`prepare_dpo_dataset` renders every row the way SFT renders its samples. A
+string `prompt` counts as one user turn. The new `prompt` is the chat
+template's generation prompt (`enable_thinking=False`), with `<\|audio\|>`
+wrapped in the audio bos/eos tokens unless it is already wrapped; each response
+becomes the rest of its assistant turn, up to the end-of-turn token. All three
+come out as plain strings, so TRL tokenises them with the tokenizer's normal
+call, which adds BOS as in SFT (`apply_chat_template(tokenize=True)` does not).
+
+It raises, naming the row, on a malformed prompt, a prompt without exactly one
+`<\|audio\|>`, an empty response, a missing column, a chat template whose
+generation prompt is not the start of its assistant turn, or an assistant turn
+that does not end with the tokenizer's `eos_token`. A tokenizer without a chat
+template takes string prompts only: they and their responses are used as they
+are, and a warning is logged.
 
 Embedded `Audio()` datasets are loaded with decoding disabled (datasets 5.x
 otherwise requires `torchcodec`); the collator and preflight decode the FLAC
@@ -47,10 +55,10 @@ or check with the preflight below. `truncation_mode` must be `keep_start`:
 `keep_end` truncates from the start and would drop the `<|audio|>` placeholder
 while the audio features remain in the batch, silently ignoring the audio.
 
-For conversational prompts, the trained completion is what TRL cuts after the
-common prefix between the prompt and prompt+response tokenisations: the
-assistant turn header and the end-of-turn token are part of that completion,
-not only the response text.
+The trained completion is the response and its end-of-turn token; the
+assistant turn header belongs to the prompt. The only difference from an SFT
+sample is the newline the template writes after the end-of-turn token, which is
+left out.
 
 ## Running
 
@@ -90,6 +98,13 @@ the healthy signature. Both `logps/chosen` and `logps/rejected` falling far
 below zero is the known DPO degeneration; watch them from the first hundred
 steps.
 
+Check the starting point too. At step 1 the response the model already produces
+(`rejected`, in a set built from its own outputs) should score near what SFT
+gives it, about -0.1 to -0.3 nats per token. A starting value of several nats
+per token means the inputs are not in the checkpoint's training format.
+`logps/*` are sums over the completion tokens, so divide by the completion's
+length before comparing.
+
 MELT-specific metrics ride on the training rows too: `gpu_peak_gb`, and for
 a MoE adapter `train_router/aux_loss` and `train_router/entropy` (the same
 signals standard MELT training logs). The resolved config is also written to
@@ -112,10 +127,6 @@ signals standard MELT training logs). The resolved config is also written to
   with the per-component learning rates.
 - With a MoE adapter, the training loss includes the router balancing term but
   the evaluation loss does not.
-- On the first 500 rows of `truecase-dpo-v1`, the preflight reports
-  `trimmed_prompt_rows: 16` (3.2%): TRL tokenises those prompts differently
-  alone than followed by a response, so the end of the prompt is cut from the
-  training context there.
 
 ## Preflight on the real dataset
 
@@ -130,5 +141,6 @@ It prints the share of rows whose tokenised prompt is trimmed because it is
 not a prefix of prompt + response, the longest prompt and prompt + response in
 tokens, the audio-duration range, identical chosen/rejected pairs, and how
 many `<\|audio\|>` placeholders would be truncated at the configured
-`max_length`. It exits non-zero if any row would be truncated; raise
-`dpo.max_length` and rerun.
+`max_length`, then the first row's prompt and chosen completion decoded from
+the token ids, to check the format by eye. It exits non-zero if any row would
+be truncated; raise `dpo.max_length` and rerun.

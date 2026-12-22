@@ -25,6 +25,7 @@ from trl.trainer.dpo_trainer import DataCollatorForPreference, DPOTrainer
 
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
+from ..logging_utils import get_logger
 from ..modeling import MELTForCausalLM, MELTProcessor
 from .config import expand_env_vars, save_config, trainer_args_dict
 from .save_checks import (
@@ -34,6 +35,9 @@ from .save_checks import (
     write_tokenizer_legacy,
 )
 from .trainer import MELTTrainer
+
+
+logger = get_logger(__name__)
 
 
 class MELTDPOModel(nn.Module):
@@ -262,46 +266,61 @@ def _validate_dpo_row(row: dict, index: int, processor: MELTProcessor) -> bool:
 
 
 def prepare_dpo_dataset(dataset: Dataset, processor: MELTProcessor) -> Dataset:
-    """Validate a preference dataset and wrap each prompt's audio placeholder.
+    """Validate a preference dataset and render each row as SFT renders it.
 
-    Conversational prompts also get ``chat_template_kwargs = {"enable_thinking": False}``
-    so TRL renders the chat template the way MELT's own data pipeline does.
+    SFT trains on the chat template's text, tokenised by a normal tokenizer call
+    that adds BOS. TRL tokenises that way only for plain strings, so ``prompt``,
+    ``chosen`` and ``rejected`` all come out as strings: the template's
+    generation prompt (a string ``prompt`` is one user turn) with the audio
+    placeholder wrapped in its bos/eos tokens, and the rest of each rendered
+    assistant turn up to its end-of-turn token. Without a chat template, string
+    prompts and their responses are used as they are.
     """
     required = ("prompt", "chosen", "rejected", "audio")
     missing = [column for column in required if column not in dataset.column_names]
     if missing:
         raise ValueError(f"row 0: dataset is missing required column(s) {missing}")
 
-    conversational_flags = []
+    tokenizer = processor.tokenizer
+    has_template = bool(getattr(tokenizer, "chat_template", None))
     for i, row in enumerate(dataset):
-        conversational_flags.append(_validate_dpo_row(row, i, processor))
-    has_conversational = any(conversational_flags)
+        if _validate_dpo_row(row, i, processor) and not has_template:
+            raise ValueError(f"row {i}: a conversational prompt needs a chat template, and the tokenizer has none")
+    if not has_template:
+        logger.warning("The tokenizer has no chat template: DPO prompts and responses are used as they are.")
 
-    def transform(row: dict) -> dict:
+    def render(messages: list[dict], add_generation_prompt: bool) -> str:
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
+        )
+
+    def transform(row: dict, index: int) -> dict:
+        out = {**row}
         prompt = row["prompt"]
-        if isinstance(prompt, str):
-            text = prompt
-            if processor.audio_bos_token not in text:
-                text = processor._surround_bos_eos_mm_tokens(text)
-            out = {**row, "prompt": text}
-            if has_conversational:
-                out["chat_template_kwargs"] = {}
-            return out
-        messages = []
-        for message in prompt:
-            content = message["content"]
-            if processor.audio_bos_token not in content:
-                content = processor._surround_bos_eos_mm_tokens(content)
-            messages.append({**message, "content": content})
-        return {
-            **row,
-            "prompt": messages,
-            "chosen": [{"role": "assistant", "content": row["chosen"]}],
-            "rejected": [{"role": "assistant", "content": row["rejected"]}],
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
+        if has_template:
+            messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+            prompt = render(messages, add_generation_prompt=True)
+            for column in ("chosen", "rejected"):
+                answer = {"role": "assistant", "content": row[column].strip()}
+                full = render([*messages, answer], add_generation_prompt=False)
+                if not full.startswith(prompt):
+                    raise ValueError(
+                        f"row {index}: the chat template renders the generation prompt differently from an "
+                        "assistant turn"
+                    )
+                out[column] = full[len(prompt) :].rstrip()
+                # TRL appends eos_token to a response that does not end with it.
+                if tokenizer.eos_token and not out[column].endswith(tokenizer.eos_token):
+                    raise ValueError(
+                        f"row {index}: the rendered {column} turn does not end with the tokenizer's eos_token "
+                        f"{tokenizer.eos_token!r}"
+                    )
+        if processor.audio_bos_token not in prompt:
+            prompt = processor._surround_bos_eos_mm_tokens(prompt)
+        out["prompt"] = prompt
+        return out
 
-    return dataset.map(transform)
+    return dataset.map(transform, with_indices=True)
 
 
 _DPO_FIELDS = frozenset(DPOConfig.__dataclass_fields__)

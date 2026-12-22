@@ -9,17 +9,19 @@ import importlib.util
 import inspect
 import io
 import json
+import logging
 import math
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
 import pytest
 import soundfile as sf
 import torch
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
 from datasets import Audio, Dataset, DatasetInfo, Features, Value
 from omegaconf import OmegaConf
@@ -114,11 +116,18 @@ def _tiny_model(seed: int = 0, adapter_type: str = "mlp") -> MELTForCausalLM:
 
 
 def _tokenizer() -> PreTrainedTokenizerFast:
-    vocab = {"<pad>": PAD, "<s>": BOS, "</s>": EOS, **{f"w{i}": i for i in range(3, LIMIT)}}
+    """A tiny stand-in for a checkpoint tokenizer.
+
+    As in the real one, a normal call prepends BOS and ``eos_token`` is the end-of-turn token.
+    """
+    words = ["user", "assistant", "Transcribe", ".", "hello", "world", "there"]
+    vocab = {"<pad>": PAD, "<s>": BOS, "</s>": EOS, **{word: i for i, word in enumerate(words, 3)}}
+    vocab.update({f"w{i}": i for i in range(len(vocab), LIMIT)})
     assert len(vocab) == LIMIT
     backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<pad>"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()
-    return PreTrainedTokenizerFast(
+    backend.post_processor = processors.TemplateProcessing(single="<s> $A", special_tokens=[("<s>", BOS)])
+    tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=backend,
         pad_token="<pad>",
         bos_token="<s>",
@@ -132,6 +141,9 @@ def _tokenizer() -> PreTrainedTokenizerFast:
             "im_end_token": "<|im_end|>",
         },
     )
+    # Set afterwards: passed to the constructor, it would be added first and take the AUDIO id.
+    tokenizer.eos_token = "<|im_end|>"
+    return tokenizer
 
 
 def _processor() -> MELTProcessor:
@@ -460,25 +472,130 @@ def _rows():
     ]
 
 
-def test_conversational_prompt_is_wrapped_and_gets_template_kwargs():
-    ds = prepare_dpo_dataset(Dataset.from_list(_rows()[:1]), _processor())
-    assert ds[0]["prompt"][0]["content"] == "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
-    assert ds[0]["chat_template_kwargs"] == {"enable_thinking": False}
+RENDERED_PROMPT = (
+    "<|im_start|>user\n<|audio_bos|><|audio|><|audio_eos|> Transcribe.<|im_end|>\n<|im_start|>assistant\n"
+)
 
 
-def test_string_prompt_is_wrapped_and_gets_no_template_kwargs():
+def test_conversational_prompt_is_rendered_to_strings():
+    rows = _rows()[:1]
+    rows[0]["chosen"] = "  hello world \n"
+    ds = prepare_dpo_dataset(Dataset.from_list(rows), _processor())
+    assert ds[0]["prompt"] == RENDERED_PROMPT
+    assert ds[0]["chosen"] == "hello world<|im_end|>"
+    assert ds[0]["rejected"] == "hello there<|im_end|>"
+    assert "chat_template_kwargs" not in ds.column_names
+
+
+def test_string_prompt_is_rendered_as_one_user_turn():
     ds = prepare_dpo_dataset(Dataset.from_list(_rows()[1:]), _processor())
-    assert ds[0]["prompt"] == "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
+    assert ds[0]["prompt"] == RENDERED_PROMPT
+    assert (ds[0]["chosen"], ds[0]["rejected"]) == ("hello world<|im_end|>", "hello there<|im_end|>")
     assert "chat_template_kwargs" not in ds.column_names
 
 
 def test_already_wrapped_prompt_is_left_alone():
     rows = _rows()[:1]
     rows[0]["prompt"][0]["content"] = "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
-    assert (
-        prepare_dpo_dataset(Dataset.from_list(rows), _processor())[0]["prompt"][0]["content"]
-        == rows[0]["prompt"][0]["content"]
+    assert prepare_dpo_dataset(Dataset.from_list(rows), _processor())[0]["prompt"] == RENDERED_PROMPT
+
+
+def _sft_input_ids(processor: MELTProcessor, text: str) -> list[int]:
+    """The ids SFT feeds the model for one cut with this transcript and the ``_rows()`` instruction."""
+    from lhotse import CutSet, MonoCut, Recording, SupervisionSegment
+
+    from melt.training.data.audio.lhotse.dataset import SpeechToTextDataset
+
+    buffer = io.BytesIO()
+    sf.write(buffer, _audio(0.5, 0)["array"], 16000, format="WAV")
+    cut = MonoCut(
+        id="cut",
+        start=0.0,
+        duration=0.5,
+        channel=0,
+        recording=Recording.from_bytes(buffer.getvalue(), recording_id="cut"),
+        supervisions=[SupervisionSegment(id="cut", recording_id="cut", start=0.0, duration=0.5, text=text)],
+        custom={"tags": {"task": "asr", "lang": "en"}},
     )
+    config = OmegaConf.create(
+        {
+            "apply_chat_template": True,
+            "prompt_template_selection": "custom",
+            "prompt_template": "{audio_token} Transcribe.",
+        }
+    )
+    dataset = SpeechToTextDataset(processor, config, is_train=False, return_labels=False)
+    return dataset[CutSet.from_cuts([cut])]["input_ids"][0].tolist()
+
+
+def _trl_tokenise(prompt: str | list, processor: MELTProcessor) -> dict:
+    """Prepare one row, then run TRL's own dataset tokenisation on it."""
+    row = {"prompt": prompt, "chosen": "Hello World.", "rejected": "hello there", "audio": _audio(0.5, 0)}
+    prepared = prepare_dpo_dataset(Dataset.from_list([row]), processor)
+    args = SimpleNamespace(dataset_num_proc=None, max_length=512, truncation_mode="keep_start")
+    trainer = SimpleNamespace(_tokenizer=processor.tokenizer)
+    return DPOTrainer._prepare_dataset(trainer, prepared, processor.tokenizer, args, "train")[0]
+
+
+ONE_TURN_PROMPTS = pytest.mark.parametrize(
+    "prompt",
+    ["<|audio|> Transcribe.", [{"role": "user", "content": "<|audio|> Transcribe."}]],
+    ids=["string", "messages"],
+)
+
+
+@ONE_TURN_PROMPTS
+def test_dpo_tokens_match_what_sft_trains_on(prompt):
+    processor = _processor()
+    tokenised = _trl_tokenise(prompt, processor)
+    sft_ids = _sft_input_ids(processor, "hello there")
+    turn_end = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
+    last_turn_end = max(i for i, token in enumerate(sft_ids) if token == turn_end)
+    assert tokenised["prompt_ids"] + tokenised["rejected_ids"] == sft_ids[: last_turn_end + 1]
+
+
+@ONE_TURN_PROMPTS
+def test_dpo_sample_has_one_bos_and_one_turn_end(prompt):
+    processor = _processor()
+    tokenised = _trl_tokenise(prompt, processor)
+    turn_end = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
+    for column in ("chosen_ids", "rejected_ids"):
+        sample = tokenised["prompt_ids"] + tokenised[column]
+        assert sample[0] == BOS and sample.count(BOS) == 1
+        assert tokenised[column].count(turn_end) == 1 and tokenised[column][-1] == turn_end
+
+
+def test_without_chat_template_string_rows_pass_through_with_one_warning(caplog):
+    processor = _processor()
+    processor.tokenizer.chat_template = None
+    with caplog.at_level(logging.WARNING, logger="melt.training.dpo"):
+        ds = prepare_dpo_dataset(Dataset.from_list(_rows()[1:] * 2), processor)
+    assert ds[0]["prompt"] == "<|audio_bos|><|audio|><|audio_eos|> Transcribe."
+    assert (ds[0]["chosen"], ds[0]["rejected"]) == ("hello world", "hello there")
+    assert sum("no chat template" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_without_chat_template_a_conversational_prompt_raises():
+    processor = _processor()
+    processor.tokenizer.chat_template = None
+    with pytest.raises(ValueError, match="row 0.*chat template"):
+        prepare_dpo_dataset(Dataset.from_list(_rows()[:1]), processor)
+
+
+def test_generation_prompt_unlike_the_assistant_turn_raises():
+    processor = _processor()
+    processor.tokenizer.chat_template = CHAT_TEMPLATE.replace(
+        "assistant\\n' }}{%- endif", "assistant\\nthink\\n' }}{%- endif"
+    )
+    with pytest.raises(ValueError, match="row 0.*generation prompt"):
+        prepare_dpo_dataset(Dataset.from_list(_rows()[:1]), processor)
+
+
+def test_assistant_turn_that_does_not_end_with_eos_raises():
+    processor = _processor()
+    processor.tokenizer.eos_token = "</s>"
+    with pytest.raises(ValueError, match="row 0.*eos_token"):
+        prepare_dpo_dataset(Dataset.from_list(_rows()[:1]), processor)
 
 
 @pytest.mark.parametrize(
@@ -954,10 +1071,10 @@ def _preflight_module():
     return module
 
 
-def _tokenize_ids(tokenizer, prompt, **kw):
+def _tokenize_ids(tokenizer, prompt):
     from trl.data_utils import _tokenize
 
-    return _tokenize(tokenizer, prompt, **kw)["input_ids"]
+    return _tokenize(tokenizer, prompt)["input_ids"]
 
 
 def test_preflight_counts_trimmed_prompts_and_lengths():
@@ -967,12 +1084,16 @@ def test_preflight_counts_trimmed_prompts_and_lengths():
     report = preflight(Dataset.from_list(rows), processor, max_length=None)
     assert report["rows"] == 3 and report["identical_pairs"] == 0
     prepared = prepare_dpo_dataset(Dataset.from_list(rows), processor)
-    expected = max(
-        len(_tokenize_ids(processor.tokenizer, row["prompt"], add_generation_prompt=True))
-        for row in prepared
-    )
+    expected = max(len(_tokenize_ids(processor.tokenizer, row["prompt"])) for row in prepared)
     assert report["max_prompt_tokens"] == expected
     assert report["trimmed_prompt_rows"] == 0
+
+
+def test_preflight_decodes_the_first_row():
+    decoded = _preflight_module().decoded_first_row(Dataset.from_list(_rows()[:1]), _processor())
+    assert decoded["first_row_prompt"].startswith("<s>") and "<|im_start|>" in decoded["first_row_prompt"]
+    assert "hello world" in decoded["first_row_chosen"] and "<|im_end|>" in decoded["first_row_chosen"]
+    assert "<|im_start|>" not in decoded["first_row_chosen"]
 
 
 def test_preflight_reports_identical_pairs():
@@ -1009,3 +1130,4 @@ def test_cli_exits_nonzero_on_truncated_audio(tmp_path, capsys):
         text=True,
     )
     assert proc.returncode != 0 and "truncated_audio_rows" in proc.stdout
+    assert "first_row_prompt: '<s>" in proc.stdout and "first_row_chosen: " in proc.stdout

@@ -3,7 +3,8 @@
 Runs ``prepare_dpo_dataset`` and TRL's tokenisation over a slice of the real
 dataset and reports prompt/response lengths, TRL's trimmed-prompt share,
 identical chosen/rejected pairs, audio durations, and rows whose prompt would
-be dropped by ``max_length`` in ``keep_start`` truncation.
+be dropped by ``max_length`` in ``keep_start`` truncation. It also prints the
+first row's prompt and chosen completion, decoded from the token ids.
 
 Usage:
     python projects/dpo/preflight.py --config projects/dpo/dpo.yaml \\
@@ -24,26 +25,30 @@ from melt.training.train_self_distill import load_layered_config
 
 
 def _prompt_and_responses(processor: MELTProcessor, row: dict) -> tuple[list[int], list[int], list[int]]:
+    """Tokenise a prepared row the way TRL does for plain strings."""
     tokenizer = processor.tokenizer
-    conversational = isinstance(row["prompt"], list)
     chosen = row["chosen"]
     rejected = row["rejected"]
-    if not conversational:
-        eos = tokenizer.eos_token or ""
-        if not chosen.endswith(eos):
-            chosen = chosen + eos
-        if not rejected.endswith(eos):
-            rejected = rejected + eos
-        prompt_ids = _tokenize(tokenizer, row["prompt"])["input_ids"]
-        prompt_chosen_ids = _tokenize(tokenizer, row["prompt"] + chosen)["input_ids"]
-        prompt_rejected_ids = _tokenize(tokenizer, row["prompt"] + rejected)["input_ids"]
-        return prompt_ids, prompt_chosen_ids, prompt_rejected_ids
-
-    apply_kwargs = {"tools": None, **(row.get("chat_template_kwargs") or {})}
-    prompt_ids = _tokenize(tokenizer, row["prompt"], add_generation_prompt=True, **apply_kwargs)["input_ids"]
-    prompt_chosen_ids = _tokenize(tokenizer, row["prompt"] + chosen, **apply_kwargs)["input_ids"]
-    prompt_rejected_ids = _tokenize(tokenizer, row["prompt"] + rejected, **apply_kwargs)["input_ids"]
+    eos = tokenizer.eos_token or ""
+    if not chosen.endswith(eos):
+        chosen = chosen + eos
+    if not rejected.endswith(eos):
+        rejected = rejected + eos
+    prompt_ids = _tokenize(tokenizer, row["prompt"])["input_ids"]
+    prompt_chosen_ids = _tokenize(tokenizer, row["prompt"] + chosen)["input_ids"]
+    prompt_rejected_ids = _tokenize(tokenizer, row["prompt"] + rejected)["input_ids"]
     return prompt_ids, prompt_chosen_ids, prompt_rejected_ids
+
+
+def decoded_first_row(dataset, processor: MELTProcessor) -> dict[str, str]:
+    """Decode the first row's prompt and chosen completion from the ids TRL trains on."""
+    row = prepare_dpo_dataset(dataset.select(range(1)), processor)[0]
+    prompt_ids, prompt_chosen_ids, _ = _prompt_and_responses(processor, row)
+    prompt_len = common_prefix_length(prompt_ids, prompt_chosen_ids)
+    return {
+        "first_row_prompt": processor.tokenizer.decode(prompt_ids[:prompt_len]),
+        "first_row_chosen": processor.tokenizer.decode(prompt_chosen_ids[prompt_len:]),
+    }
 
 
 def preflight(dataset, processor: MELTProcessor, max_length: int | None) -> dict[str, float | int]:
@@ -125,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     report = preflight(dataset, processor, max_length)
     for key, value in report.items():
         print(f"{key}: {value}")
+    if len(dataset) > 0:
+        for key, value in decoded_first_row(dataset, processor).items():
+            print(f"{key}: {value!r}")
     return 1 if report["truncated_audio_rows"] > 0 else 0
 
 
