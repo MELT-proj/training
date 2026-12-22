@@ -9,6 +9,7 @@ These tests focus on the OmegaConf-based config approach:
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1344,6 +1345,48 @@ class TestTagWriteReadRoundTrip:
         ds = SpeechTextQEDataset(processor=None, config=cfg, is_train=True)
 
         assert ds._get_score(cut) == pytest.approx(0.84)
+
+
+class _CharProcessor:
+    """MELTProcessor stand-in: one token per character, so labels decode back to the text."""
+
+    audio_token = ""
+    audio_token_id = audio_bos_token_id = audio_eos_token_id = -1
+    tokenizer = SimpleNamespace(pad_token_id=-1, bos_token_id=-1)
+
+    def __call__(self, text, **kwargs):
+        return {"input_ids": torch.tensor([[ord(c) for c in t] for t in text])}
+
+
+class TestTargetCasing:
+    """The target is the transcript as written: the datasets must not lowercase it."""
+
+    @staticmethod
+    def _cut():
+        from lhotse import CutSet
+        from lhotse.testing.dummies import DummyManifest
+
+        cut = next(iter(DummyManifest(CutSet, begin_id=0, end_id=1, with_data=True)))
+        cut.supervisions[0].text = " Hello World from Berlin. "
+        return cut
+
+    def test_casing_reaches_the_labels(self):
+        from lhotse import CutSet
+
+        from melt.training.data.audio.lhotse.dataset import SpeechToTextDataset
+
+        ds = SpeechToTextDataset(processor=_CharProcessor(), config=OmegaConf.create({}))
+        labels = ds[CutSet.from_cuts([self._cut()])]["labels"]
+
+        assert "".join(map(chr, labels[0].tolist())) == "Hello World from Berlin."
+
+    def test_casing_reaches_the_map_dataset_text(self):
+        from melt.training.data.audio.lhotse.map_dataset import MELTMapDataset
+
+        cfg = OmegaConf.create({"input_cfg": []})
+        ds = MELTMapDataset(cuts=[self._cut()], processor=None, config=cfg)
+
+        assert ds[0]["text"] == "Hello World from Berlin."
 
 
 class TestSharManifestDiscovery:

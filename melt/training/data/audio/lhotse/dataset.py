@@ -235,8 +235,8 @@ class SpeechToTextDataset(torch.utils.data.Dataset):
                 )
                 continue
 
-            # Strip leading/trailing whitespace and make it lowercase
-            text = text.strip().lower()
+            # Strip leading/trailing whitespace; the casing is part of the target
+            text = text.strip()
 
             # Get task and language tags
             task, lang, src_lang, tgt_lang = self._get_tags(cut)

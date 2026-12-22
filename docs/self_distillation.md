@@ -120,9 +120,9 @@ cannot be combined with the instruction mix, whose templates come from
 - Every step generates up to `distill.max_new_tokens` tokens with HF
   `generate` (MELT's audio-embedding model cannot be served by vLLM), so a step
   costs several times an MA step. Measure it before sizing a run.
-- The teacher reads the transcript after the dataset's lowercasing (punctuation
-  kept), i.e. exactly the text the gold-transcript MA arm trains its labels on.
-  AZeroS feeds the raw transcript.
+- The teacher reads the transcript as written (casing and punctuation kept, as
+  in AZeroS), i.e. exactly the text the gold-transcript MA arm trains its labels
+  on.
 - The method assumes an instruct decoder whose instruction-free reply actually
   restates the content of the input (AZeroS's "self-elicit" condition, their
   §5.7). Check that on the target decoder before training: a decoder that

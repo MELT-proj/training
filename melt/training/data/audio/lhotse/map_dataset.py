@@ -156,7 +156,7 @@ class MELTMapDataset(torch.utils.data.Dataset):
         )
         if not text or not text.strip():
             return {"__invalid__": True, "cut_id": cut.id}
-        text = text.strip().lower()
+        text = text.strip()
 
         # --- tags ---
         task, lang, src_lang, tgt_lang = get_tags_from_cut(cut)
