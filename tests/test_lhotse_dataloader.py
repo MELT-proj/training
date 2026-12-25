@@ -1968,6 +1968,40 @@ class TestCutFilter:
         with pytest.raises(ValueError, match="a0000 has non-string"):
             load(field="custom.n", cased=True)
 
+    def test_id_exclusion_list(self, tmp_path):
+        """``not_in_file`` on ``id`` drops the listed cuts of the leaves the rule matches, next to a WER rule."""
+        a = _write_indexed_shar(tmp_path / "ds" / "a", "a")
+        s = _write_indexed_shar(tmp_path / "ds" / "s", "s")
+        self._scores(tmp_path, "a", list(range(0, 4000, 100)))
+        drop = tmp_path / "drop.txt"
+        drop.write_text("a0000\na0003\ns0001\n\nnot-a-cut\n")
+        rules = {
+            "asr_wer": {"match": {"task": "asr"}, "array": "wer", "max": 0.0999},
+            "drop_list": {"match": {"task": "asr"}, "field": "id", "not_in_file": str(drop)},
+        }
+        entries = [self._entry(a, "asr", 1.0), self._entry(s, "st", 1.0)]
+        ids = self._ids(self._cfg(tmp_path, entries, rules=rules))
+        assert sorted(i for i in ids if i[0] == "a") == [f"a{k:04d}" for k in (1, 2, 4, 5, 6, 7, 8, 9)]
+        assert len([i for i in ids if i[0] == "s"]) == 40  # the rule does not match the ST leaf
+
+    def test_id_exclusion_list_errors(self, tmp_path):
+        a = _write_indexed_shar(tmp_path / "ds" / "a", "a")
+        self._scores(tmp_path, "a", list(range(40)))
+        empty = tmp_path / "empty.txt"
+        empty.write_text("")
+
+        def load(**rule):
+            return self._ids(self._cfg(tmp_path, [self._entry(a, "asr")], rules={"r": rule}))
+
+        with pytest.raises(FileNotFoundError, match="not_in_file list not found"):
+            load(field="id", not_in_file=str(tmp_path / "missing.txt"))
+        with pytest.raises(ValueError, match="is empty"):
+            load(field="id", not_in_file=str(empty))
+        with pytest.raises(ValueError, match="cannot be combined"):
+            load(field="id", not_in_file=str(empty), max=1)
+        with pytest.raises(ValueError, match="applies to `field` rules"):
+            load(array="wer", not_in_file=str(empty))
+
 class TestCutFilterWorkers:
     def test_step_reaches_forked_workers(self, tmp_path):
         """The trainer-side counter must be visible inside a running DataLoader worker."""
