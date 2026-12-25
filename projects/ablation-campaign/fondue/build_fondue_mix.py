@@ -51,6 +51,11 @@ VoxPopuli-Mosel from ``mosel_stats.py`` run on MN5 and its score arrays copied o
     python3 projects/ablation-campaign/fondue/build_fondue_mix.py render \\
         --datasets-root <mirror>/shar --cache <mirror>/mix_weights_hours.json
 
+    # The clean mix (see CLEAN_RENDERED) is the same two steps into new files, from the same
+    # Fondue-sources.yaml: `render --clean ...`, then `falar --base Fondue-anneal-clean.yaml
+    # --out Fondue-anneal-falar-clean.yaml` and `synth --base Fondue-anneal-falar-clean.yaml
+    # --out Fondue-anneal-synth-clean.yaml`.
+
     # 3. SpeechBlocks-Synth-v1 into the annealing config (reads the rendered Fondue-anneal.yaml; no cache, no data;
     #    quality/speechblocks_synth_v1.json comes from data-utils/synth_st/make_mix_spec.py in MELT-proj/preprocessing)
     python3 projects/ablation-campaign/fondue/build_fondue_mix.py synth
@@ -81,6 +86,24 @@ TEMPLATE = HERE / "Fondue-template.yaml"
 SOURCES = HERE / "Fondue-sources.yaml"
 RENDERED = {"constant": HERE / "Fondue.yaml", "anneal": HERE / "Fondue-anneal.yaml"}
 QUALITY = HERE / "quality"
+
+# --- the clean mix (backlog D9/D10) ---------------------------------------------------
+# ``--clean`` renders NEW files beside the deployed ones, which stay as they are:
+#   * WER histograms with the recogniser's unwritable characters folded (asr_wer_dist.clean.json,
+#     the fold infra/build_asr_scores.py writes into the score arrays; el, ru, ro);
+#   * no voxpopuli_mosel/mt (its cuts are almost all another language);
+#   * a cut-id exclusion list on every other Mosel leaf (other-language speech, boilerplate, loops,
+#     length outliers, VoxPopuli dev/test speech), its hours taken off via mosel_drop_dist.json
+#     (quality/build_mosel_drops.py writes both).
+# The list is not in git. It is read from $LOCAL_DROP_LISTS_DIR, else <scores root>/drop-lists.
+CLEAN_RENDERED = {"constant": HERE / "Fondue-clean.yaml", "anneal": HERE / "Fondue-anneal-clean.yaml"}
+CLEAN_ASR_DIST = "asr_wer_dist.clean.json"
+MOSEL_DROP_DIST = "mosel_drop_dist.json"
+CLEAN_DROPPED_LEAVES = ("voxpopuli_mosel/mt/train",)
+DROP_TAG = "mosel"
+DROP_LIST = (
+    "${oc.env:LOCAL_DROP_LISTS_DIR,${oc.env:LOCAL_ASR_SCORES_DIR}/drop-lists}/voxpopuli_mosel_drop_ids.txt"
+)
 
 # Canary's values (PI, 11-05). At alpha 0.2 the corpora a filter all but empties were
 # drawn thousands of times; 0.7 while annealing is dropped with it.
@@ -297,7 +320,7 @@ def leaf_yaml(entry: dict, indent: int) -> list[str]:
     ]
 
 
-def cut_filter_rules(phase: str, bands: list[tuple[float, float]]) -> list[str]:
+def cut_filter_rules(phase: str, bands: list[tuple[float, float]], clean: bool = False) -> list[str]:
     """The rules of one phase: a WER rule per band in use, the BLASER gate, an xCOMET rule per SPITE target."""
     k = 0 if phase == "constant" else 1
     lines = []
@@ -310,6 +333,13 @@ def cut_filter_rules(phase: str, bands: list[tuple[float, float]]) -> list[str]:
             "          array: wer",
             "          missing: keep # languages neither recognizer covers",
             f"          max: {band[k] - 0.0001:.4f}",
+        ]
+    if clean:
+        lines += [
+            "        mosel_drop: # Mosel cuts the clean mix leaves out, by id (quality/build_mosel_drops.py)",
+            f"          match: {{task: asr, drop_list: {DROP_TAG}}}",
+            "          field: id",
+            f'          not_in_file: "{DROP_LIST}"',
         ]
     lines += [
         "        st_align: # audio and English transcript aligned before xCOMET says anything",
@@ -471,11 +501,12 @@ class Survival:
     ASR: the WER histogram (0.05-wide bins, hours) of the leaf's (corpus, language); the
     two Granary subsets are told apart because ``ast`` was scored as its own corpus.
     SPITE: the BLASER x xCOMET histogram (hours) of the leaf's (corpus, target).
-    A leaf with no histogram keeps everything, and is reported.
+    A leaf with no histogram keeps everything, and is reported. ``clean`` reads the folded
+    ASR histograms and takes the Mosel drop list's hours off.
     """
 
-    def __init__(self, quality: Path) -> None:
-        asr = json.loads((quality / "asr_wer_dist.json").read_text())
+    def __init__(self, quality: Path, clean: bool = False) -> None:
+        asr = json.loads((quality / (CLEAN_ASR_DIST if clean else "asr_wer_dist.json")).read_text())
         self.step = asr["step"]
         self.wer: dict[tuple[str, str], list[float]] = {}
         for g in asr["groups"]:
@@ -486,6 +517,10 @@ class Survival:
         # VoxPopuli-Mosel was scored on MN5 only; its histograms come from mosel_stats.py there.
         for g in json.loads((quality / "mosel_wer_dist.json").read_text()):
             self.wer[("voxpopuli_mosel", g["lang"])] = g["wer_h"]
+        self.dropped: dict[tuple[str, str], list[float]] = {}
+        if clean:
+            for g in json.loads((quality / MOSEL_DROP_DIST).read_text()):
+                self.dropped[("voxpopuli_mosel", g["lang"])] = g["wer_h"]
         st = json.loads((quality / "spite_dist.json").read_text())
         self.b_edges, self.x_edges = st["b_edges"], st["x_edges"]
         self.spite = {(g["ds"], g["tgt"]): g["src_h"] for g in st["groups"]}
@@ -508,8 +543,9 @@ class Survival:
             if h is None:
                 self.unknown.add(rel)
                 return 1.0
-            bound = wer_band(rel, tags["lang"])[k]
-            return sum(h[: round(bound / self.step)]) / sum(h)
+            n = round(wer_band(rel, tags["lang"])[k] / self.step)
+            dropped = self.dropped.get(self.asr_key(rel, tags["lang"]), [])
+            return (sum(h[:n]) - sum(dropped[:n])) / sum(h)
         if tags.get("scored") == "spite":
             corpus = "cv16" if "_cv16_" in rel else "gigaspeech"
             h = self.spite.get((corpus, tags["tgt_lang"]))
@@ -540,9 +576,29 @@ def phase_weights(sources: list[dict], phase: str) -> dict[str, float]:
     return held
 
 
+CLEAN_NOTE = (
+    "# Clean mix: WER re-banded with the el/ru/ro character fold, no voxpopuli_mosel/mt, and the Mosel cut\n"
+    "# ids of $LOCAL_DROP_LISTS_DIR (default <scores root>/drop-lists) left out. LOCAL_ASR_SCORES_DIR must\n"
+    "# hold the folded WER arrays. Both are outside git and have to be on the training host first.\n"
+)
+
+
+def clean_pool(pool: list[dict]) -> list[dict]:
+    """The pool of the clean mix: dropped leaves removed, the other Mosel leaves tagged for the id list."""
+    out = []
+    for s in pool:
+        if s["rel"] in CLEAN_DROPPED_LEAVES:
+            continue
+        if s["rel"].startswith("voxpopuli_mosel/"):
+            s = {**s, "tags": {**s["tags"], "drop_list": DROP_TAG}}
+        out.append(s)
+    return out
+
+
 def cmd_render(args: argparse.Namespace) -> None:
     os.environ.setdefault("LOCAL_ASR_SCORES_DIR", "/unused")  # only the cut filter reads it
     pool = cmw.load_sources(SOURCES, args.datasets_root)
+    rendered = CLEAN_RENDERED if args.clean else RENDERED
     cache = json.loads(Path(args.cache).read_text()) if Path(args.cache).exists() else {}
     todo = sorted(
         {
@@ -560,7 +616,10 @@ def cmd_render(args: argparse.Namespace) -> None:
     for s in pool:
         s["pool_hours"], s["cuts"] = cache[s["path"]]["hours"], cache[s["path"]]["cuts"]
         s["rel"] = s["raw_path"].replace("${oc.env:LOCAL_DATASETS_DIR}/", "", 1)
-    survival = Survival(Path(args.quality))
+    if args.clean:
+        pool = clean_pool(pool)
+        print("Left out of the clean mix: " + ", ".join(CLEAN_DROPPED_LEAVES))
+    survival = Survival(Path(args.quality), clean=args.clean)
 
     phases = {}
     for phase in ("constant", "anneal"):
@@ -596,7 +655,7 @@ def cmd_render(args: argparse.Namespace) -> None:
     bands = [wer_band(s["rel"], s["tags"]["lang"]) for s in pool if s["tags"].get("wer_band")]
 
     for phase, (sources, held) in phases.items():
-        out = RENDERED[phase]
+        out = rendered[phase]
         cmw.emit_training_config(sources, SOURCES, out, ALPHA, BETA[phase], exp_name="Fondue", weights="cuts")
         text = out.read_text()
         text = re.sub(
@@ -605,14 +664,14 @@ def cmd_render(args: argparse.Namespace) -> None:
             text,
             count=1,
         )
-        text = text.replace("        # @@CUT_FILTER_RULES@@", "\n".join(cut_filter_rules(phase, bands)))
+        text = text.replace("        # @@CUT_FILTER_RULES@@", "\n".join(cut_filter_rules(phase, bands, args.clean)))
         # Pinned here, not by the launcher's formula, which assumes a fill of 1.0.
         text = text.replace("  max_steps: -1", f"  max_steps: {max_steps}").replace(
             "    decay_type: cosine", f"    decay_type: cosine\n    num_decay_steps: {max_steps - anneal_step}"
         )
         st_share = held["st"] / sum(held.values())
         if phase == "constant":
-            stop = f"stop_after_step: {anneal_step} # the annealing phase resumes here with Fondue-anneal.yaml"
+            stop = f"stop_after_step: {anneal_step} # the annealing phase resumes here with {rendered['anneal'].name}"
             what = "Phase 1 of 2: warmup and constant LR, up to the annealing step."
         else:
             stop = (
@@ -620,7 +679,7 @@ def cmd_render(args: argparse.Namespace) -> None:
                 "  restart_data_stream: true # a new mixture: keep the model, optimizer and LR, not the stream"
             )
             what = (
-                f"Phase 2 of 2: resume from Fondue.yaml's checkpoint-{anneal_step} and anneal.\n"
+                f"Phase 2 of 2: resume from {rendered['constant'].name}'s checkpoint-{anneal_step} and anneal.\n"
                 "# The data stream restarts (the mixture changed; run.restart_data_stream), with a\n"
                 "# new data seed so it does not replay phase 1's draw order. Launch it with a\n"
                 "# MELT_SEED other than phase 1's: the launcher sets shard_seed from it."
@@ -633,7 +692,9 @@ def cmd_render(args: argparse.Namespace) -> None:
         text = text.replace(
             "# Fondue-sources.yaml: generated by build_fondue_mix.py `sources`. Do not hand-edit.\n"
             "# The pool, unweighted and unfiltered; build_fondue_mix.py `render` writes the two phase configs.",
-            f"# {out.name}: generated by build_fondue_mix.py `render`. Do not hand-edit.\n# {what}\n"
+            f"# {out.name}: generated by build_fondue_mix.py `render{' --clean' if args.clean else ''}`. "
+            f"Do not hand-edit.\n# {what}\n"
+            f"{CLEAN_NOTE if args.clean else ''}"
             f"# Weights on the hours surviving this phase's filters: ST {st_share:.1%} of them, then alpha {ALPHA} /\n"
             f"# beta {BETA[phase]} inside each task. total_hours ({total_hours:,.0f}) is the constant phase's surviving\n"
             f"# pool; max_steps {max_steps} draws it at {args.nodes} nodes x {args.gpus_per_node} GPUs and a fill of {FILL:.3f}, and\n"
@@ -826,11 +887,20 @@ def apply_asr_corpus(
     return "\n".join(out) + "\n", report
 
 
+def rename_header(text: str, default_out: Path, out: Path, default_base: Path, base: Path) -> str:
+    """The two header lines a pass writes name its default files; name the ones actually used."""
+    lines = text.split("\n")
+    for i in range(2):
+        lines[i] = lines[i].replace(default_out.name, out.name).replace(default_base.name, base.name)
+    return "\n".join(lines)
+
+
 def cmd_falar(args: argparse.Namespace) -> None:
     base = Path(args.base).read_text()
     p = FALAR_POOL
     text, rep = apply_asr_corpus(base, p["rel"], p["lang"], p["hours"], p["cuts"], Survival(Path(args.quality)))
     out = Path(args.out)
+    text = rename_header(text, FALAR_OUT, out, RENDERED["anneal"], Path(args.base))
     out.write_text(text)
     print(f"{p['rel']} -> {out}")
     print(
@@ -1193,6 +1263,7 @@ def cmd_synth(args: argparse.Namespace) -> None:
     share = None if args.share == "auto" else float(args.share)
     text, rep = apply_synth(base, spec, args.root, share, args.snapshot_every or None)
     out = Path(args.out)
+    text = rename_header(text, SYNTH_OUT, out, RENDERED["anneal"], Path(args.base))
     out.write_text(text)
     drawn = rep["drawn_hours"]
     print(f"{spec['name']} ({spec['built']}) -> {out}")
@@ -1257,6 +1328,7 @@ def main() -> None:
     r.add_argument("--nodes", type=int, default=16)
     r.add_argument("--gpus-per-node", type=int, default=4)
     r.add_argument("--cache", default=str(REPO_ROOT / "infra" / ".mix_weights_hours.json"))
+    r.add_argument("--clean", action="store_true", help="render the clean mix into Fondue-clean.yaml and -anneal-clean")
     args = p.parse_args()
     if args.cmd in ("sources", "render") and (
         not args.datasets_root or (args.cmd == "sources" and not args.scores_root)
