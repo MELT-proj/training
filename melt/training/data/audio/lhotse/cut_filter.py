@@ -26,7 +26,9 @@ and survivors are simply drawn more often.
 A condition is ``min``/``max`` (inclusive), ``in`` (a list of allowed values,
 ``field`` rules only), ``cased: true`` (``field`` rules only: keeps a text with
 both upper- and lowercase letters, or with no letter that has a case, so
-all-lowercase and ALL-CAPS texts are dropped), or, for ``array`` rules,
+all-lowercase and ALL-CAPS texts are dropped), ``not_in_file`` (``field`` rules
+only: drops a cut whose value is a line of that UTF-8 text file; with
+``field: id`` this is a cut-id exclusion list), or, for ``array`` rules,
 ``pct_min``/``pct_max``: percentiles of that source's own values, which keeps
 the same share of every source instead of the same absolute band. A condition
 can change at optimizer steps (``phases``); the step is a shared counter the
@@ -41,6 +43,7 @@ import bisect
 import math
 import multiprocessing
 import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +95,14 @@ def _plain(cfg: Any) -> Any:
     return cfg
 
 
-_COND_KEYS = ("min", "max", "pct_min", "pct_max", "in", "cased")
+_COND_KEYS = ("min", "max", "pct_min", "pct_max", "in", "cased", "not_in_file")
+
+
+@cache
+def _read_list(path: str) -> frozenset[str]:
+    """The non-empty lines of an exclusion list, read once per process."""
+    with open(path, encoding="utf-8") as f:
+        return frozenset(line.rstrip("\n") for line in f if line.strip())
 
 
 def _phases_of(level: dict, where: str) -> list[dict] | None:
@@ -193,7 +203,7 @@ def resolve_leaf_rules(rules: dict, overrides: list[Any], tags: dict) -> dict[st
         if not active[name]:
             continue
         if spec["phases"] is None:
-            raise ValueError(f"cut_filter rule {name!r} defines no condition: set min/max, pct_min/pct_max, in, cased, or phases")
+            raise ValueError(f"cut_filter rule {name!r} defines no condition: set min/max, pct_min/pct_max, in, cased, not_in_file, or phases")
         out[name] = spec
     return out
 
@@ -220,7 +230,7 @@ def compile_phases(phases: list[dict], scores: np.ndarray) -> list[tuple[int, in
     hist = None
     out = []
     for p in phases:
-        for key in ("in", "cased"):
+        for key in ("in", "cased", "not_in_file"):
             if key in p:
                 raise ValueError(f"`{key}` applies to `field` rules; an array rule takes min/max or pct_min/pct_max")
         if "pct_min" in p or "pct_max" in p:
@@ -237,8 +247,10 @@ def compile_phases(phases: list[dict], scores: np.ndarray) -> list[tuple[int, in
     return out
 
 
-def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, float | None, frozenset | None, bool]]:
-    """Field rule: ``[(from_step, lo, hi, allowed, cased)]``; None means unbounded / any value."""
+def compile_field_phases(
+    phases: list[dict],
+) -> list[tuple[int, float | None, float | None, frozenset | None, bool, str | None]]:
+    """Field rule: ``[(from_step, lo, hi, allowed, cased, list_path)]``; None means unbounded / any value."""
     out = []
     for p in phases:
         cased = "cased" in p
@@ -247,6 +259,13 @@ def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, fl
                 raise ValueError(f"`cased` must be true, got {p['cased']!r}")
             if any(k in p for k in _COND_KEYS if k != "cased"):
                 raise ValueError("`cased` cannot be combined with min/max, in or pct_min/pct_max")
+        listed = p.get("not_in_file")
+        if listed is not None:
+            if any(k in p for k in _COND_KEYS if k != "not_in_file"):
+                raise ValueError("`not_in_file` cannot be combined with another condition; write a second rule")
+            if not os.path.isfile(listed):
+                raise FileNotFoundError(f"not_in_file list not found: {listed}")
+            listed = str(listed)
         if "pct_min" in p or "pct_max" in p:
             raise ValueError(
                 "pct_min/pct_max need the source's whole distribution, which a `field` rule only "
@@ -257,7 +276,7 @@ def compile_field_phases(phases: list[dict]) -> list[tuple[int, float | None, fl
         allowed = frozenset(p["in"]) if p.get("in") is not None else None
         if allowed is not None and (lo is not None or hi is not None):
             raise ValueError("a phase uses min/max or in, not both")
-        out.append((int(p["from_step"]), lo, hi, allowed, cased))
+        out.append((int(p["from_step"]), lo, hi, allowed, cased, listed))
     return out
 
 
@@ -325,7 +344,9 @@ class FieldRule(_Phased):
 
     @staticmethod
     def describe(phase: tuple) -> str:
-        _, lo, hi, allowed, cased = phase
+        _, lo, hi, allowed, cased, listed = phase
+        if listed is not None:
+            return f"not a line of {listed}"
         if cased:
             return "cased text (upper and lower case, or no letter with case)"
         return f"in {sorted(allowed, key=str)}" if allowed is not None else f"[{lo}, {hi}]"
@@ -334,7 +355,9 @@ class FieldRule(_Phased):
         value = _get_nested_value(cut, self.field)
         if _is_missing(value):
             return self.missing == "keep"
-        _, lo, hi, allowed, cased = self.current(step)
+        _, lo, hi, allowed, cased, listed = self.current(step)
+        if listed is not None:
+            return str(value) not in _read_list(listed)
         if cased:
             if not isinstance(value, str):
                 raise ValueError(
@@ -450,6 +473,11 @@ def apply_cut_filter(
         if spec["field"] is not None:
             phases = compile_field_phases(spec["phases"])
             for phase in phases:
+                if phase[5] is not None:
+                    n_listed = len(_read_list(phase[5]))
+                    if not n_listed:
+                        raise ValueError(f"{where}: cut_filter {name}: exclusion list {phase[5]} is empty")
+                    logger.info(f"  {where}: cut_filter {name}: {n_listed} entries in {phase[5]}")
                 logger.info(
                     f"  {where}: cut_filter {name} from step {phase[0]}: {spec['field']} "
                     f"{FieldRule.describe(phase)} (read from the manifest; share kept unknown until read)"

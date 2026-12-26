@@ -8,6 +8,7 @@ mux keeps reading it), and a schedule that does not move with the batch.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -415,3 +416,72 @@ def test_falar_is_added_once_and_before_the_collection():
     synth, _ = bfm.apply_synth(bfm.RENDERED["anneal"].read_text(), json.loads(bfm.SYNTH_SPEC.read_text()))
     with pytest.raises(ValueError, match="SpeechBlocks-Synth-v1"):
         bfm.apply_asr_corpus(synth, p["rel"], p["lang"], p["hours"], p["cuts"], survival)
+
+
+# --- the clean mix (render --clean) -------------------------------------------------------
+
+
+def test_clean_pool_drops_maltese_mosel_and_tags_only_the_other_mosel_leaves():
+    pool = [{"rel": e["rel"], "tags": dict(e["tags"])} for e in _train(_all_asr_scored())]
+    clean = bfm.clean_pool(pool)
+
+    assert {s["rel"] for s in pool} - {s["rel"] for s in clean} == set(bfm.CLEAN_DROPPED_LEAVES)
+    for s in clean:
+        assert (s["tags"].get("drop_list") == bfm.DROP_TAG) == s["rel"].startswith("voxpopuli_mosel/")
+    assert not any("drop_list" in s["tags"] for s in pool), "the deployed pool is not changed"
+
+
+def test_clean_rules_apply_the_id_list_to_the_tagged_leaves_only(tmp_path, monkeypatch):
+    yaml = pytest.importorskip("yaml")
+    cut_filter = pytest.importorskip("melt.training.data.audio.lhotse.cut_filter")
+    from omegaconf import OmegaConf
+
+    monkeypatch.setenv("LOCAL_ASR_SCORES_DIR", str(tmp_path))
+    monkeypatch.delenv("LOCAL_DROP_LISTS_DIR", raising=False)
+    bands = [(0.3, 0.1)]
+    for phase in ("constant", "anneal"):
+        block = "\n".join(line[6:] for line in bfm.cut_filter_rules(phase, bands, clean=True))
+        rules = OmegaConf.to_container(OmegaConf.create(yaml.safe_load("rules:\n" + block)), resolve=True)
+        rules = cut_filter.validate_config({"scores_root": "/x", **rules})
+        assert rules["mosel_drop"]["not_in_file"] == f"{tmp_path}/drop-lists/voxpopuli_mosel_drop_ids.txt"
+        mosel = {"task": "asr", "lang": "el", "scored": "wer", "wer_band": "c30a10", "drop_list": "mosel"}
+        other = {k: v for k, v in mosel.items() if k != "drop_list"}
+        assert "mosel_drop" in cut_filter.resolve_leaf_rules(rules, [], mosel)
+        assert "mosel_drop" not in cut_filter.resolve_leaf_rules(rules, [], other)
+    assert "mosel_drop" not in "\n".join(bfm.cut_filter_rules("constant", bands))
+
+
+def test_clean_survival_takes_the_listed_mosel_hours_off(tmp_path):
+    (tmp_path / "asr_wer_dist.clean.json").write_text(json.dumps({"step": 0.05, "groups": []}))
+    (tmp_path / "mosel_wer_dist.json").write_text(json.dumps([{"lang": "cs", "wer_h": [4.0, 4.0, 0, 0, 0, 0, 2.0]}]))
+    (tmp_path / "mosel_drop_dist.json").write_text(json.dumps([{"lang": "cs", "wer_h": [1.0, 0, 0, 0, 0, 0, 0]}]))
+    (tmp_path / "spite_dist.json").write_text(json.dumps({"b_edges": [], "x_edges": [], "groups": []}))
+    leaf = {"rel": "voxpopuli_mosel/cs/train", "tags": {"task": "asr", "lang": "cs", "scored": "wer"}}
+
+    survival = bfm.Survival(tmp_path, clean=True)
+    assert survival.share(leaf, "constant") == pytest.approx(0.7)  # WER < 0.30 keeps 8 of 10 h, 1 h is listed
+    assert survival.share(leaf, "anneal") == pytest.approx(0.7)
+
+
+def test_the_committed_drop_histogram_covers_every_mosel_language_that_stays():
+    drops = json.loads((bfm.QUALITY / bfm.MOSEL_DROP_DIST).read_text())
+    assert {d["lang"] for d in drops} == set(bfm.MOSEL_LANGS) - {"mt"}
+
+
+@pytest.mark.parametrize("name", [p.name for p in bfm.CLEAN_RENDERED.values()])
+def test_rendered_clean_configs_filter_every_mosel_leaf(name, monkeypatch):
+    yaml = pytest.importorskip("yaml")
+    cut_filter = pytest.importorskip("melt.training.data.audio.lhotse.cut_filter")
+    from omegaconf import OmegaConf
+
+    monkeypatch.setenv("LOCAL_ASR_SCORES_DIR", "/scores")
+    ds = yaml.safe_load((bfm.HERE / name).read_text())["data"]["train_ds"]
+    rules = cut_filter.validate_config(OmegaConf.to_container(OmegaConf.create(ds["cut_filter"]), resolve=False))
+    mosel = 0
+    for g, leaf in _leaves(ds):
+        matched = cut_filter.resolve_leaf_rules(rules, [], {**leaf["tags"], **g.get("tags", {})})
+        is_mosel = "/voxpopuli_mosel/" in leaf["shar_path"]
+        assert ("mosel_drop" in matched) == is_mosel, leaf["shar_path"]
+        assert "/voxpopuli_mosel/mt/" not in leaf["shar_path"]
+        mosel += is_mosel
+    assert mosel == len(bfm.MOSEL_LANGS) - 1
