@@ -2981,7 +2981,7 @@ data:
           array: wer
           missing: keep # languages neither recognizer covers
           max: 0.4999
-        mosel_drop: # Mosel cuts the clean mix leaves out, by id (quality/build_mosel_drops.py)
+        mosel_drop: # Mosel cuts the clean mix leaves out, by id (preprocessing: data-utils/asr_quality/build_mosel_drops.py)
           match: {task: asr, drop_list: mosel}
           field: id
           not_in_file: "${oc.env:LOCAL_DROP_LISTS_DIR,${oc.env:LOCAL_ASR_SCORES_DIR}/drop-lists}/voxpopuli_mosel_drop_ids.txt"

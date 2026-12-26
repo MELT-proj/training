@@ -90,11 +90,12 @@ QUALITY = HERE / "quality"
 # --- the clean mix (backlog D9/D10) ---------------------------------------------------
 # ``--clean`` renders NEW files beside the deployed ones, which stay as they are:
 #   * WER histograms with the recogniser's unwritable characters folded (asr_wer_dist.clean.json,
-#     the fold infra/build_asr_scores.py writes into the score arrays; el, ru, ro);
+#     el, ru, ro; preprocessing: data-utils/asr_quality/fold_asr_wer.py, the same fold the score
+#     arrays get when infra/build_asr_scores.py reads its output);
 #   * no voxpopuli_mosel/mt (its cuts are almost all another language);
 #   * a cut-id exclusion list on every other Mosel leaf (other-language speech, boilerplate, loops,
 #     length outliers, VoxPopuli dev/test speech), its hours taken off via mosel_drop_dist.json
-#     (quality/build_mosel_drops.py writes both).
+#     (preprocessing: data-utils/asr_quality/build_mosel_drops.py writes both).
 # The list is not in git. It is read from $LOCAL_DROP_LISTS_DIR, else <scores root>/drop-lists.
 CLEAN_RENDERED = {"constant": HERE / "Fondue-clean.yaml", "anneal": HERE / "Fondue-anneal-clean.yaml"}
 CLEAN_ASR_DIST = "asr_wer_dist.clean.json"
@@ -336,7 +337,7 @@ def cut_filter_rules(phase: str, bands: list[tuple[float, float]], clean: bool =
         ]
     if clean:
         lines += [
-            "        mosel_drop: # Mosel cuts the clean mix leaves out, by id (quality/build_mosel_drops.py)",
+            "        mosel_drop: # Mosel cuts the clean mix leaves out, by id (preprocessing: data-utils/asr_quality/build_mosel_drops.py)",
             f"          match: {{task: asr, drop_list: {DROP_TAG}}}",
             "          field: id",
             f'          not_in_file: "{DROP_LIST}"',
